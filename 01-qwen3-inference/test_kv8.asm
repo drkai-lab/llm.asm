@@ -2,8 +2,6 @@
 ; test_kv8.asm — Zero-libc standalone unit test for the Phase B2 INT8 KV
 ; kernels (kv8_store_row / kv8_dot / kv8_saxpy in shared/transformer.asm),
 ; driven by scripts/test_kv8.py against a NumPy reference.
-;
-; BUT: the kernels are local (non-global) labels inside transformer.asm,
 ; ============================================================================
 
 bits 64
