@@ -103,6 +103,54 @@ def read_tensor_f32(f, hdr, data_offset: int, name: str) -> np.ndarray:
         raise ValueError(f"Unsupported dtype {dtype} for tensor {name}")
 
 
+class TensorStore:
+    """Tensor reader for a HuggingFace checkpoint directory.
+
+    Supports both layouts:
+      - single file: model.safetensors
+      - sharded: model-XXXXX-of-XXXXX.safetensors files mapped by
+        model.safetensors.index.json ("weight_map": tensor -> shard file)
+
+    Shard files are opened lazily and cached (header parsed once per
+    shard), so peak memory stays at one tensor plus the shard headers.
+    """
+
+    def __init__(self, model_dir: str):
+        self.model_dir = model_dir
+        index_path = os.path.join(model_dir, "model.safetensors.index.json")
+        if os.path.exists(index_path):
+            with open(index_path, "r") as f:
+                index = json.load(f)
+            self.weight_map = dict(index["weight_map"])
+            print(f"Sharded checkpoint: {len(self.weight_map)} tensors in "
+                  f"{len(set(self.weight_map.values()))} shard(s) (index.json)")
+        else:
+            single = os.path.join(model_dir, "model.safetensors")
+            hdr, _ = load_safetensors_header(single)
+            self.weight_map = {name: "model.safetensors"
+                               for name in hdr if name != "__metadata__"}
+        self._shards = {}  # filename -> (fileobj, hdr, data_offset)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.weight_map
+
+    def _shard(self, filename: str):
+        if filename not in self._shards:
+            path = os.path.join(self.model_dir, filename)
+            hdr, data_offset = load_safetensors_header(path)
+            self._shards[filename] = (open(path, "rb"), hdr, data_offset)
+        return self._shards[filename]
+
+    def read_f32(self, name: str) -> np.ndarray:
+        f, hdr, data_offset = self._shard(self.weight_map[name])
+        return read_tensor_f32(f, hdr, data_offset, name)
+
+    def close(self):
+        for f, _, _ in self._shards.values():
+            f.close()
+        self._shards.clear()
+
+
 def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> bytes:
     """Quantize [M, K] float32 matrix into per-row split Q8_0 bytes."""
     assert w.ndim == 2
@@ -306,14 +354,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     untied = force_untied or not tie_emb
     version = VERSION_V3 if (quant_id == QUANT_Q4_0 or untied) else (VERSION_V2 if use_fp16 else VERSION_V1)
 
-    st_path = os.path.join(model_dir, "model.safetensors")
     tok_path = os.path.join(model_dir, "tokenizer.json")
-    hdr, data_offset = load_safetensors_header(st_path)
+    store = TensorStore(model_dir)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tok_blob = build_tokenizer_blob(tok_path, vocab_size)
 
-    with open(st_path, "rb") as sf, open(out_path, "wb") as out:
+    with open(out_path, "wb") as out:
         # Reserve header
         out.write(b"\x00" * HEADER_SIZE)
 
@@ -323,10 +370,10 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
         # 2. Embeddings (lm_head lives here too when tied; see section 5)
         off_embed = pad64(out)
-        emb = read_tensor_f32(sf, hdr, data_offset, "model.embed_tokens.weight")
+        emb = store.read_f32("model.embed_tokens.weight")
         assert emb.shape == (vocab_size, dim), f"Unexpected embed shape {emb.shape}"
-        if "lm_head.weight" in hdr and tie_emb and not force_untied:
-            lmh = read_tensor_f32(sf, hdr, data_offset, "lm_head.weight")
+        if "lm_head.weight" in store and tie_emb and not force_untied:
+            lmh = store.read_f32("lm_head.weight")
             max_diff = float(np.max(np.abs(emb - lmh)))
             assert max_diff == 0.0, f"tie_word_embeddings=True but diff={max_diff}"
             print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
@@ -343,10 +390,10 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             prefix = f"model.layers.{l}"
 
             # 4 FP32 norm vectors
-            in_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.input_layernorm.weight")
-            q_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.self_attn.q_norm.weight")
-            k_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.self_attn.k_norm.weight")
-            post_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.post_attention_layernorm.weight")
+            in_norm = store.read_f32(f"{prefix}.input_layernorm.weight")
+            q_norm = store.read_f32(f"{prefix}.self_attn.q_norm.weight")
+            k_norm = store.read_f32(f"{prefix}.self_attn.k_norm.weight")
+            post_norm = store.read_f32(f"{prefix}.post_attention_layernorm.weight")
 
             assert in_norm.shape == (dim,)
             assert q_norm.shape == (head_dim,)
@@ -370,7 +417,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             ]
             for name, expected_shape in proj_specs:
                 pad64(out)
-                mat = read_tensor_f32(sf, hdr, data_offset, name)
+                mat = store.read_f32(name)
                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
                 out.write(quantize(mat))
 
@@ -386,7 +433,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
         # 4. Final RMSNorm
         off_final_norm = pad64(out)
-        final_norm = read_tensor_f32(sf, hdr, data_offset, "model.norm.weight")
+        final_norm = store.read_f32("model.norm.weight")
         assert final_norm.shape == (dim,)
         out.write(final_norm.astype("<f4").tobytes())
 
@@ -396,11 +443,11 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         off_lm_head = 0
         if untied:
             off_lm_head = pad64(out)
-            if "lm_head.weight" in hdr:
-                lmh = read_tensor_f32(sf, hdr, data_offset, "lm_head.weight")
+            if "lm_head.weight" in store:
+                lmh = store.read_f32("lm_head.weight")
                 src = "lm_head.weight"
             else:
-                lmh = read_tensor_f32(sf, hdr, data_offset, "model.embed_tokens.weight")
+                lmh = store.read_f32("model.embed_tokens.weight")
                 src = "model.embed_tokens.weight (tied copy)"
             assert lmh.shape == (vocab_size, dim), f"Unexpected lm_head shape {lmh.shape}"
             print(f"Quantizing lm_head {lmh.shape} -> {quant} (untied, from {src})...")
@@ -445,6 +492,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         assert len(header) == HEADER_SIZE
         out.seek(0)
         out.write(header)
+
+    store.close()
 
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
