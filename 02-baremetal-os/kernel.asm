@@ -1180,6 +1180,15 @@ print_boot_banner:
     mov     edi, 1
     lea     rsi, [rel ban_qwen]
     call    write_cstr
+    ; Quant label follows the loaded model's header (v3 HDR_QUANT via
+    ; CTX_QUANT): Q4_0 for QUANT_Q4_0, Q8_0 otherwise (incl. v1/v2 files).
+    lea     rax, [rel g_ctx]
+    cmp     dword [rax + CTX_QUANT], QUANT_Q4_0
+    lea     rsi, [rel ban_q8_str]
+    lea     rcx, [rel ban_q4_str]
+    cmove   rsi, rcx
+    mov     edi, 1
+    call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
     shr     rax, 20                     ; MiB
@@ -1575,7 +1584,9 @@ ban_ram:        db "  RAM   : ", 0
 ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
-ban_qwen:       db "Qwen3-0.6B Q8_0 (", 0
+ban_qwen:       db "Qwen3-0.6B ", 0
+ban_q8_str:     db "Q8_0 (", 0
+ban_q4_str:     db "Q4_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_ctx:    db ", 28L, ctx=", 0
 
