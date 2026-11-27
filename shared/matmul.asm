@@ -11,6 +11,16 @@
 ;     [row + 0 .. row + K - 1]         : K int8 weights
 ;     [row + K .. row + row_stride - 1]: K/32 fp32 block scales
 ;
+; Q4_0 layout (.asmbin v3, QUANT_Q4_0): GGUF-style interleaved blocks.
+;   Each block of 32 values = [fp16 scale (2B)][16 bytes of 4-bit values].
+;   Byte j (0..15) holds values 2j.. in its LOW nibble first: value[j] is the
+;   low nibble of byte j, value[j+16] is the high nibble of byte j.
+;   Dequantized value = (nibble - 8) * scale.  Row stride = (K / 32) * 18
+;   bytes (multiple of 64 for all Qwen3 K, which are multiples of 1024).
+;   Q4 kernels always take FP32 activations (accuracy-first, no quantize_x).
+;   Runtime selection: matmul_set_quant(QUANT_Q4_0) makes every
+;   matmul_q8_0_range call dispatch to matmul_q4_0_range instead.
+;
 ; Compile-time modes:
 ;   FAST_Q8=1 (default): Q8_0 x Q8_0 INT8xINT8 AVX2 (vpabsb + vpsignb +
 ;                        vpmaddubsw + vpmaddwd + vcvtdq2ps + vfmadd231ps),
@@ -22,10 +32,14 @@
 ;
 ; Functions:
 ;   matmul_set_fp16   : (uint64 is_fp16)
+;   matmul_set_quant  : (uint64 quant)  [QUANT_Q8_0 / QUANT_Q4_0, v3]
+;   matmul_get_quant  : () -> uint64 quant
 ;   quantize_x_q8_0   : (const float *x, uint64 K)  [FAST_Q8=1]
 ;   dequant_row_q8_0  : (const void *row_ptr, float *out, uint64 K)
+;   dequant_row_q4_0  : (const void *row_ptr, float *out, uint64 K)
 ;   matmul_q8_0_range : (const void *W, const float *x, float *out,
 ;                        uint64 K, uint64 r0, uint64 r1)
+;   matmul_q4_0_range : same signature as matmul_q8_0_range
 ;   dot_f32_avx2      : (const float *a, const float *b, uint64 n) -> xmm0
 ;   saxpy_f32_avx2    : (float *dst, const float *src, uint64 n, float alpha)
 ; ============================================================================
@@ -46,10 +60,14 @@ default rel
 section .text
 
 global matmul_set_fp16
+global matmul_set_quant
+global matmul_get_quant
 %if FAST_Q8
 global quantize_x_q8_0
 %endif
 global dequant_row_q8_0
+global dequant_row_q4_0
+global matmul_q4_0_range
 global matmul_q8_0_range
 global dot_f32_avx2
 global saxpy_f32_avx2
@@ -63,6 +81,19 @@ matmul_set_fp16:
     test    rdi, rdi
     setnz   al
     mov     [rel g_fp16_scales], eax
+    ret
+
+; ----------------------------------------------------------------------------
+; void matmul_set_quant(uint64 quant) / uint64 matmul_get_quant(void)
+; Selects the weight format for all subsequent matmul range calls:
+; QUANT_Q8_0 (0, default) or QUANT_Q4_0 (1, .asmbin v3).
+; ----------------------------------------------------------------------------
+matmul_set_quant:
+    mov     [rel g_quant], edi
+    ret
+
+matmul_get_quant:
+    mov     eax, [rel g_quant]
     ret
 
 ; ----------------------------------------------------------------------------
@@ -114,6 +145,167 @@ dequant_row_q8_0:
     inc     rax
     jmp     .lp
 .done:
+    ret
+
+; ----------------------------------------------------------------------------
+; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
+; rdi = row_ptr, rsi = out, rdx = K (multiple of 32)
+; GGUF Q4_0 blocks: [fp16 scale][16B nibbles] per 32 values; low nibble of
+; byte j is value j, high nibble is value j+16; value = (nibble - 8) * scale.
+; ----------------------------------------------------------------------------
+dequant_row_q4_0:
+    mov     rcx, rdx
+    shr     rcx, 5                      ; nb = K / 32
+    xor     eax, eax                    ; b = 0
+.lp:
+    cmp     rax, rcx
+    jae     .done
+    mov     r8, rax
+    imul    r8, 18                      ; block byte offset = b * 18
+    mov     r9, rax
+    shl     r9, 7                       ; out byte offset = b * 128
+
+    movzx   r10d, word [rdi + r8]       ; fp16 scale
+    vmovd   xmm4, r10d
+    vcvtph2ps xmm4, xmm4
+    vbroadcastss ymm4, xmm4             ; ymm4 = scale
+
+    ; values 0..7   = low nibbles of bytes 0..7
+    vpmovzxbd ymm0, qword [rdi + r8 + 2]
+    vpand   ymm0, ymm0, [rel q4_mask_lo]
+    vcvtdq2ps ymm0, ymm0
+    vsubps  ymm0, ymm0, [rel q4_eight]
+    vmulps  ymm0, ymm0, ymm4
+    vmovups [rsi + r9], ymm0
+    ; values 8..15  = low nibbles of bytes 8..15
+    vpmovzxbd ymm0, qword [rdi + r8 + 10]
+    vpand   ymm0, ymm0, [rel q4_mask_lo]
+    vcvtdq2ps ymm0, ymm0
+    vsubps  ymm0, ymm0, [rel q4_eight]
+    vmulps  ymm0, ymm0, ymm4
+    vmovups [rsi + r9 + 32], ymm0
+    ; values 16..23 = high nibbles of bytes 0..7
+    vpmovzxbd ymm0, qword [rdi + r8 + 2]
+    vpand   ymm0, ymm0, [rel q4_mask_hi]
+    vpsrld  ymm0, ymm0, 4
+    vcvtdq2ps ymm0, ymm0
+    vsubps  ymm0, ymm0, [rel q4_eight]
+    vmulps  ymm0, ymm0, ymm4
+    vmovups [rsi + r9 + 64], ymm0
+    ; values 24..31 = high nibbles of bytes 8..15
+    vpmovzxbd ymm0, qword [rdi + r8 + 10]
+    vpand   ymm0, ymm0, [rel q4_mask_hi]
+    vpsrld  ymm0, ymm0, 4
+    vcvtdq2ps ymm0, ymm0
+    vsubps  ymm0, ymm0, [rel q4_eight]
+    vmulps  ymm0, ymm0, ymm4
+    vmovups [rsi + r9 + 96], ymm0
+
+    inc     rax
+    jmp     .lp
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; void matmul_q4_0_range(const void *W, const float *x, float *out,
+;                        uint64 K, uint64 r0, uint64 r1)
+; Q4_0 x FP32 GEMV, accuracy-first: nibbles are expanded to FP32 in-register
+; and accumulated with FMA against the raw FP32 activation vector (no
+; activation quantization). Same calling convention as matmul_q8_0_range.
+; Row stride = (K / 32) * 18 bytes.
+; ----------------------------------------------------------------------------
+matmul_q4_0_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     r15, r9
+    sub     r15, r8                     ; rows_left = r1 - r0
+    jle     .exit
+
+    lea     rdx, [rdx + r8 * 4]         ; out_ptr = out + r0 * 4
+    mov     rbp, rsi                    ; x (FP32)
+    mov     r13, rcx                    ; K
+    mov     r14, rcx
+    shr     r14, 5
+    imul    r14, 18                     ; row_stride = (K / 32) * 18
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi                    ; w_cur = W + r0 * row_stride
+    mov     rbx, rax
+
+align 16
+.row_lp:
+    vxorps  ymm0, ymm0, ymm0            ; FP32 accumulator (vector of partials)
+    mov     r12, rbx                    ; blk_ptr
+    xor     r8d, r8d                    ; x byte offset (b * 128)
+    mov     rcx, r13
+    shr     rcx, 5                      ; nb
+.blk_lp:
+    test    rcx, rcx
+    jz      .row_done
+
+    movzx   eax, word [r12]             ; fp16 scale
+    vmovd   xmm4, eax
+    vcvtph2ps xmm4, xmm4
+    vbroadcastss ymm4, xmm4
+
+    vpmovzxbd ymm1, qword [r12 + 2]
+    vpand   ymm1, ymm1, [rel q4_mask_lo]
+    vcvtdq2ps ymm1, ymm1
+    vsubps  ymm1, ymm1, [rel q4_eight]
+    vmulps  ymm1, ymm1, ymm4
+    vfmadd231ps ymm0, ymm1, [rbp + r8]
+
+    vpmovzxbd ymm1, qword [r12 + 10]
+    vpand   ymm1, ymm1, [rel q4_mask_lo]
+    vcvtdq2ps ymm1, ymm1
+    vsubps  ymm1, ymm1, [rel q4_eight]
+    vmulps  ymm1, ymm1, ymm4
+    vfmadd231ps ymm0, ymm1, [rbp + r8 + 32]
+
+    vpmovzxbd ymm1, qword [r12 + 2]
+    vpand   ymm1, ymm1, [rel q4_mask_hi]
+    vpsrld  ymm1, ymm1, 4
+    vcvtdq2ps ymm1, ymm1
+    vsubps  ymm1, ymm1, [rel q4_eight]
+    vmulps  ymm1, ymm1, ymm4
+    vfmadd231ps ymm0, ymm1, [rbp + r8 + 64]
+
+    vpmovzxbd ymm1, qword [r12 + 10]
+    vpand   ymm1, ymm1, [rel q4_mask_hi]
+    vpsrld  ymm1, ymm1, 4
+    vcvtdq2ps ymm1, ymm1
+    vsubps  ymm1, ymm1, [rel q4_eight]
+    vmulps  ymm1, ymm1, ymm4
+    vfmadd231ps ymm0, ymm1, [rbp + r8 + 96]
+
+    add     r12, 18
+    add     r8, 128
+    dec     rcx
+    jmp     .blk_lp
+
+.row_done:
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+    vmovss  [rdx], xmm0
+    add     rdx, 4
+    add     rbx, r14
+    dec     r15
+    jnz     .row_lp
+
+.exit:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 %if FAST_Q8
@@ -265,6 +457,8 @@ quantize_x_q8_0:
 ;   - 100% bit-for-bit identical per row for ANY partitioning (1T..64T)
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_quant], 1      ; QUANT_Q4_0 (.asmbin v3)?
+    je      matmul_q4_0_range
     push    rbx
     push    rbp
     push    r12
@@ -448,6 +642,8 @@ align 16
 ; Auto-detects v1 FP32 scales vs v2 FP16 scales via g_fp16_scales.
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_quant], 1      ; QUANT_Q4_0 (.asmbin v3)?
+    je      matmul_q4_0_range
     push    rbx
     push    rbp
     push    r12
@@ -771,6 +967,12 @@ saxpy_f32_avx2:
 .done:
     ret
 
+section .rodata
+align 32
+q4_mask_lo:   dd 15, 15, 15, 15, 15, 15, 15, 15
+q4_mask_hi:   dd 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0
+q4_eight:     dd 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0
+
 %if FAST_Q8
 section .rodata
 align 32
@@ -785,6 +987,7 @@ q8_min_i8:    db -127
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+g_quant:       resd 1                   ; QUANT_*: 0 = Q8_0 (default), 1 = Q4_0
 %if FAST_Q8
 alignb 64
 q8_xq:        resb Q8_MAX_K

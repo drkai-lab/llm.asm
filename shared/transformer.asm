@@ -36,7 +36,9 @@ extern silu_mul_avx2
 extern vec_add_avx2
 
 extern matmul_set_fp16
+extern matmul_set_quant
 extern dequant_row_q8_0
+extern dequant_row_q4_0
 extern dot_f32_avx2
 extern saxpy_f32_avx2
 
@@ -111,18 +113,39 @@ model_init:
     js      .err_mmap
 %endif
 
-    ; Verify header magic and version (v1 fp32 scales or v2 fp16 scales)
+    ; Verify header magic and version (v1 fp32 scales, v2 fp16 scales, v3 quant+lm_head)
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr
     mov     eax, [r15 + HDR_VERSION]
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+    cmp     eax, ASMBIN_VERSION_V3
     jne     .err_bad_hdr
 .ver_ok:
+    ; v3 header extension (reserved tail of v1/v2 header): quant type and
+    ; optional untied lm_head offset. v1/v2 files keep the Q8_0/tied defaults.
+    mov     dword [rbx + CTX_QUANT], 0
+    mov     qword [rbx + CTX_LM_HEAD_PTR], 0
+    cmp     eax, ASMBIN_VERSION_V3
+    jne     .ver_ext_done
+    mov     eax, [r15 + HDR_QUANT]
+    mov     [rbx + CTX_QUANT], eax
+    mov     rax, [r15 + HDR_OFF_LM_HEAD]
+    test    rax, rax
+    jz      .ver_ext_done
+    add     rax, r15
+    mov     [rbx + CTX_LM_HEAD_PTR], rax
+.ver_ext_done:
+    mov     edi, [rbx + CTX_QUANT]
+    call    matmul_set_quant
+    mov     eax, [r15 + HDR_VERSION]    ; restore version for scale-mode logic below
     xor     ecx, ecx
     test    dword [r15 + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     setnz   cl
+    cmp     eax, ASMBIN_VERSION_V3
+    je      .store_scale_mode           ; v3: flag bit alone decides Q8 scale dtype
     cmp     eax, ASMBIN_VERSION_V2
     jb      .store_scale_mode
     mov     ecx, 1
@@ -417,6 +440,8 @@ transformer_forward:
 
     ; 1. Embedding lookup: dequantize row token_id of embed_tokens into buf_x
     mov     rax, [rbx + CTX_DIM]
+    cmp     dword [rbx + CTX_QUANT], QUANT_Q4_0
+    je      .emb_q4
     mov     ecx, [rbx + CTX_SCALE_SHIFT]
     mov     rdx, rax
     shr     rdx, cl
@@ -426,6 +451,17 @@ transformer_forward:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, rax                    ; dim
     call    dequant_row_q8_0
+    jmp     .emb_done
+.emb_q4:
+    mov     rdx, rax
+    shr     rdx, 5
+    imul    rdx, 18                     ; emb_row_stride = (dim / 32) * 18
+    imul    rdi, rdx
+    add     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, rax                    ; dim
+    call    dequant_row_q4_0
+.emb_done:
 
     ; 2. Compute RoPE cos/sin tables ONCE for this position (reused by all 28 layers!)
     mov     rdi, [rbx + CTX_BUF_COS]
@@ -464,11 +500,18 @@ transformer_forward:
     add     rax, rcx
 
     ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
+    ;         Q4_0 (v3): row_stride(K) = (K / 32) * 18
     mov     ecx, [rbx + CTX_SCALE_SHIFT]
     mov     r12, [rbx + CTX_DIM]
     mov     r13, r12
     shr     r13, cl
     add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
+    cmp     dword [rbx + CTX_QUANT], QUANT_Q4_0
+    jne     .dim_stride_ok
+    mov     r12, [rbx + CTX_DIM]
+    shr     r12, 5
+    imul    r12, 18                     ; r12 = dim_stride Q4_0 (576 for K=1024)
+.dim_stride_ok:
 
     ALIGN64 rax
     mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
@@ -493,6 +536,12 @@ transformer_forward:
     mov     rdx, r13
     shr     rdx, cl
     add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
+    cmp     dword [rbx + CTX_QUANT], QUANT_Q4_0
+    jne     .qdim_stride_ok
+    mov     r13, [rbx + CTX_Q_DIM]
+    shr     r13, 5
+    imul    r13, 18                     ; q_dim_stride Q4_0
+.qdim_stride_ok:
     imul    r13, [rbx + CTX_DIM]
     add     rax, r13
 
@@ -817,7 +866,11 @@ transformer_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
+    mov     rdi, [rbx + CTX_LM_HEAD_PTR]
+    test    rdi, rdi
+    jnz     .lm_head_ok
     mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
+.lm_head_ok:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]
     mov     rcx, [rbx + CTX_VOCAB_SIZE]

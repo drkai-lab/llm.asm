@@ -26,6 +26,7 @@ default rel
 
 extern sys_mmap_anon
 extern matmul_q8_0_range
+extern matmul_get_quant
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -264,6 +265,11 @@ tp_shutdown:
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
+    ; Q4_0 weights (.asmbin v3) consume raw FP32 activations: skip the
+    ; Q8_0 activation quantization entirely (matmul dispatches on g_quant).
+    call    matmul_get_quant
+    test    eax, eax
+    jnz     .no_quantize
     ; Quantize input vector x[0..K-1] to Q8_0 ONCE for all worker threads
     push    rdi
     push    rsi
@@ -278,6 +284,7 @@ tp_matmul_q8_0:
     pop     rdx
     pop     rsi
     pop     rdi
+.no_quantize:
 %endif
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1

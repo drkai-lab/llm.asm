@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
 """
-Export Qwen3-0.6B (BF16 safetensors + tokenizer.json) into a compact,
+Export Qwen3 (BF16 safetensors + tokenizer.json) into a compact,
 64-byte aligned, directly mmap-able .asmbin file for pure x86-64 asm-llm.
 
-Weight format: Per-row split Q8_0 (block size = 32, symmetric int8 in [-127, 127]):
-  Each row of K elements (K multiple of 32) is stored as:
+Weight formats:
+  Q8_0 (v1/v2, default): Per-row split Q8_0 (block size = 32, symmetric
+    int8 in [-127, 127]). Each row of K elements (K multiple of 32):
     - v2 (--scale-dtype fp16, default): [K int8 weights][K/32 * 2B fp16 scales]
       For Qwen3-0.6B (K in {1024, 2048, 3072}), row strides are {1088, 2176, 3264} B.
     - v1 (--scale-dtype fp32):          [K int8 weights][K/32 * 4B fp32 scales]
       For Qwen3-0.6B (K in {1024, 2048, 3072}), row strides are {1152, 2304, 3456} B.
+  Q4_0 (v3 only, --quant q4_0): GGUF-style interleaved blocks. Each block of
+    32 values = [fp16 scale (2B)][16 bytes of 4-bit values]; byte j holds
+    value j in its LOW nibble and value j+16 in its HIGH nibble, and the
+    dequantized value is (nibble - 8) * scale. Row stride = (K/32) * 18 B.
   Every row stride is an exact multiple of 64 bytes, ensuring 32-byte aligned AVX2 loads.
+
+.asmbin v3 header: identical 128-byte layout to v1/v2, but the 16 reserved
+tail bytes are used: off_lm_head (u64, offset 112; 0 = tied, use embed
+section), quant (u32, offset 120; 0 = Q8_0, 1 = Q4_0), reserved (u32, 124).
+v3 is emitted when --quant q4_0 is selected, when the model is untied
+(tie_word_embeddings=False, lm_head written as its own section), or when
+--force-untied is given. Q8_0 tied exports stay byte-identical v1/v2.
 """
 
 import argparse
@@ -22,9 +34,12 @@ import numpy as np
 MAGIC = b"ASML"
 VERSION_V1 = 1
 VERSION_V2 = 2
+VERSION_V3 = 3
 FLAG_TIED_EMB = 1
 FLAG_QK_NORM = 2
 FLAG_FP16_SCALES = 4
+QUANT_Q8_0 = 0
+QUANT_Q4_0 = 1
 HEADER_SIZE = 128
 TOK_HEADER_SIZE = 64
 HT_BITS = 19
@@ -116,6 +131,48 @@ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> 
     row_packed = np.concatenate([q_flat.view(np.uint8), s_bytes], axis=1)
     assert row_packed.shape == (M, K + nb * scale_bytes_per_block)
     return row_packed.tobytes()
+
+
+def quantize_matrix_q4_0(w: np.ndarray) -> bytes:
+    """Quantize [M, K] float32 matrix into GGUF-style Q4_0 bytes.
+
+    Per block of 32 values: scale = max(|w|) / 7 in fp16, nibbles are
+    round(w / scale) + 8 clamped to [0, 15]. Byte j packs value j in its
+    low nibble and value j+16 in its high nibble (GGUF Q4_0 order).
+    Row stride = (K / 32) * 18 bytes (a multiple of 64 for all Qwen3 dims,
+    which are multiples of 1024).
+    """
+    assert w.ndim == 2
+    M, K = w.shape
+    assert K % 32 == 0, f"K={K} must be a multiple of 32"
+    nb = K // 32
+    row_stride = nb * 18
+    # Note: row_stride is a multiple of 64 for all Qwen3 K (multiples of
+    # 1024). For other K the matrix-boundary pad64 here and the ALIGN64 in
+    # transformer.asm still keep exporter and runtime layouts identical.
+    blocks = w.reshape(M, nb, 32).astype(np.float32, copy=False)
+    amax = np.max(np.abs(blocks), axis=2)  # [M, nb]
+    scale_f16 = (amax / np.float32(7.0)).astype(np.float16)
+    scale_eff = scale_f16.astype(np.float32)
+    inv_scale = np.where(scale_eff > 0.0, np.float32(1.0) / scale_eff, np.float32(0.0)).astype(np.float32)
+    q = np.clip(np.rint(blocks * inv_scale[:, :, None]) + 8, 0, 15).astype(np.uint8)  # [M, nb, 32]
+    packed = q[:, :, :16] | (q[:, :, 16:] << 4)  # [M, nb, 16]
+    out = np.empty((M, nb, 18), dtype=np.uint8)
+    out[:, :, 0:2] = scale_f16.astype("<f2").view(np.uint8).reshape(M, nb, 2)
+    out[:, :, 2:18] = packed
+    return out.tobytes()
+
+
+def dequantize_matrix_q4_0(buf: bytes, M: int, K: int) -> np.ndarray:
+    """Reference dequantizer for quantize_matrix_q4_0 output (tests/tools)."""
+    nb = K // 32
+    raw = np.frombuffer(buf, dtype=np.uint8).reshape(M, nb, 18)
+    scales = raw[:, :, 0:2].copy().view(np.float16).reshape(M, nb).astype(np.float32)
+    packed = raw[:, :, 2:18]
+    q = np.empty((M, nb, 32), dtype=np.uint8)
+    q[:, :, :16] = packed & 0x0F
+    q[:, :, 16:] = packed >> 4
+    return ((q.astype(np.float32) - 8.0) * scales[:, :, None]).reshape(M, K)
 
 
 def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
@@ -220,10 +277,16 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
     return bytes(buf)
 
 
-def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16"):
+def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
+                 quant: str = "q8_0", force_untied: bool = False):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
-    version = VERSION_V2 if use_fp16 else VERSION_V1
+    quant_id = QUANT_Q4_0 if quant == "q4_0" else QUANT_Q8_0
+
+    def quantize(mat: np.ndarray) -> bytes:
+        if quant_id == QUANT_Q4_0:
+            return quantize_matrix_q4_0(mat)
+        return quantize_matrix_q8_0_row_split(mat, scale_dtype=scale_dtype)
     with open(os.path.join(model_dir, "config.json"), "r") as f:
         cfg = json.load(f)
 
@@ -237,6 +300,11 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     rms_norm_eps = float(cfg["rms_norm_eps"])
     rope_theta = float(cfg["rope_theta"])
     tie_emb = bool(cfg.get("tie_word_embeddings", True))
+
+    # v3 is required for Q4_0 and for any untied export (separate lm_head
+    # section); tied Q8_0 keeps the legacy v1/v2 format byte-for-byte.
+    untied = force_untied or not tie_emb
+    version = VERSION_V3 if (quant_id == QUANT_Q4_0 or untied) else (VERSION_V2 if use_fp16 else VERSION_V1)
 
     st_path = os.path.join(model_dir, "model.safetensors")
     tok_path = os.path.join(model_dir, "tokenizer.json")
@@ -253,18 +321,18 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         off_tokenizer = pad64(out)
         out.write(tok_blob)
 
-        # 2. Embeddings (tied with lm_head)
+        # 2. Embeddings (lm_head lives here too when tied; see section 5)
         off_embed = pad64(out)
         emb = read_tensor_f32(sf, hdr, data_offset, "model.embed_tokens.weight")
         assert emb.shape == (vocab_size, dim), f"Unexpected embed shape {emb.shape}"
-        if "lm_head.weight" in hdr and tie_emb:
+        if "lm_head.weight" in hdr and tie_emb and not force_untied:
             lmh = read_tensor_f32(sf, hdr, data_offset, "lm_head.weight")
             max_diff = float(np.max(np.abs(emb - lmh)))
             assert max_diff == 0.0, f"tie_word_embeddings=True but diff={max_diff}"
             print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
             del lmh
-        print(f"Quantizing embed_tokens {emb.shape} -> Q8_0 (scale_dtype={scale_dtype}, v{version})...")
-        out.write(quantize_matrix_q8_0_row_split(emb, scale_dtype=scale_dtype))
+        print(f"Quantizing embed_tokens {emb.shape} -> {quant} (scale_dtype={scale_dtype}, v{version})...")
+        out.write(quantize(emb))
         del emb
 
         # 3. Transformer layers (fixed 64-byte aligned stride)
@@ -290,7 +358,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             out.write(k_norm.astype("<f4").tobytes())
             out.write(post_norm.astype("<f4").tobytes())
 
-            # 7 Q8_0 projection matrices in fixed order
+            # 7 projection matrices in fixed order
             proj_specs = [
                 (f"{prefix}.self_attn.q_proj.weight", (n_heads * head_dim, dim)),
                 (f"{prefix}.self_attn.k_proj.weight", (n_kv_heads * head_dim, dim)),
@@ -304,7 +372,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                 pad64(out)
                 mat = read_tensor_f32(sf, hdr, data_offset, name)
                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
-                out.write(quantize_matrix_q8_0_row_split(mat, scale_dtype=scale_dtype))
+                out.write(quantize(mat))
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start
@@ -321,14 +389,31 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         final_norm = read_tensor_f32(sf, hdr, data_offset, "model.norm.weight")
         assert final_norm.shape == (dim,)
         out.write(final_norm.astype("<f4").tobytes())
+
+        # 5. Untied lm_head (v3 only): its own section, same quantization as
+        # every other matrix. Source is lm_head.weight when the checkpoint
+        # has one; --force-untied on a tied checkpoint duplicates embed.
+        off_lm_head = 0
+        if untied:
+            off_lm_head = pad64(out)
+            if "lm_head.weight" in hdr:
+                lmh = read_tensor_f32(sf, hdr, data_offset, "lm_head.weight")
+                src = "lm_head.weight"
+            else:
+                lmh = read_tensor_f32(sf, hdr, data_offset, "model.embed_tokens.weight")
+                src = "model.embed_tokens.weight (tied copy)"
+            assert lmh.shape == (vocab_size, dim), f"Unexpected lm_head shape {lmh.shape}"
+            print(f"Quantizing lm_head {lmh.shape} -> {quant} (untied, from {src})...")
+            out.write(quantize(lmh))
+            del lmh
+
         file_size = pad64(out)
 
         # Write 128-byte header
-        flags = (FLAG_TIED_EMB if tie_emb else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
+        flags = (FLAG_TIED_EMB if tie_emb and not force_untied else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
         eos_1 = 151645  # <|im_end|>
         eos_2 = 151643  # <|endoftext|>
-        header = struct.pack(
-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
+        hdr_args = [
             MAGIC,
             version,
             dim,
@@ -351,31 +436,39 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             layer_stride,
             off_final_norm,
             file_size,
-            b"\x00" * 16,
-        )
+        ]
+        if version >= VERSION_V3:
+            # Reserved tail: off_lm_head (u64), quant (u32), reserved (u32)
+            header = struct.pack("<4sIIIIIIIIIffIIIIQQQQQQQII", *hdr_args, off_lm_head, quant_id, 0)
+        else:
+            header = struct.pack("<4sIIIIIIIIIffIIIIQQQQQQ16s", *hdr_args, b"\x00" * 16)
         assert len(header) == HEADER_SIZE
         out.seek(0)
         out.write(header)
 
     dt = time.time() - t0
     print(f"\nExport complete: {out_path}")
-    print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
+    print(f"  Format       : .asmbin v{version} (quant={quant}, scale_dtype={scale_dtype}, flags=0x{flags:x})")
     print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
     print(f"  off_tokenizer: {off_tokenizer:,}")
     print(f"  off_embed    : {off_embed:,}")
     print(f"  off_layers   : {off_layers:,} (stride={layer_stride:,} x {n_layers})")
     print(f"  off_final_nrm: {off_final_norm:,}")
+    print(f"  off_lm_head  : {off_lm_head:,}")
     print(f"  Elapsed      : {dt:.2f} s")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Export Qwen3-0.6B safetensors to .asmbin Q8_0")
-    ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16", help="Directory containing Qwen3-0.6B config.json, model.safetensors, tokenizer.json")
+    ap = argparse.ArgumentParser(description="Export Qwen3 safetensors to .asmbin (Q8_0 v1/v2, Q4_0 / untied v3)")
+    ap.add_argument("--model-dir", default="models/qwen3-0.6b-bf16", help="Directory containing config.json, model.safetensors, tokenizer.json")
     ap.add_argument("--out", default="models/qwen3-0.6b-q8_0.asmbin", help="Output .asmbin path")
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
+    ap.add_argument("--quant", choices=["q8_0", "q4_0"], default="q8_0", help="Weight quantization (q4_0 -> .asmbin v3, GGUF-style blocks)")
+    ap.add_argument("--force-untied", action="store_true", help="Write lm_head as its own v3 section even for tied models (duplicates embed when no lm_head.weight exists)")
     args = ap.parse_args()
-    export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype)
+    export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
+                 quant=args.quant, force_untied=args.force_untied)
 
 
 if __name__ == "__main__":

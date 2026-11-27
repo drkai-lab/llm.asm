@@ -42,9 +42,14 @@
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V3   3
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+
+; --- .asmbin v3 quant types (HDR_QUANT) ---
+%define QUANT_Q8_0          0           ; per-row split Q8_0 (v1/v2 layout)
+%define QUANT_Q4_0          1           ; GGUF-style Q4_0 blocks (see matmul.asm)
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -68,6 +73,11 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
+; v3 only: the 16 reserved tail bytes of the v1/v2 header (offsets 112..127).
+; v1/v2 files MUST be read as if these were zero: quant = Q8_0, no lm_head.
+%define HDR_OFF_LM_HEAD     112         ; uint64: 0 = tied (use embed section)
+%define HDR_QUANT           120         ; uint32: QUANT_* (v3 only)
+%define HDR_RESERVED3       124         ; uint32: must be 0
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -154,4 +164,6 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_SIZE            384
+%define CTX_LM_HEAD_PTR     384         ; v3: lm_head section ptr, 0 = tied (use CTX_EMB_PTR)
+%define CTX_QUANT           392         ; uint32: QUANT_* from v3 header (0 for v1/v2)
+%define CTX_SIZE            400
