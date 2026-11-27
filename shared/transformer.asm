@@ -50,6 +50,10 @@ extern tp_gqa_attn
 section .text
 
 global g_ctx
+global g_kv8_mode
+global kv8_store_row
+global kv8_dot
+global kv8_saxpy
 global model_init
 global model_free
 global transformer_forward
@@ -78,6 +82,10 @@ model_init:
     sub     rsp, STAT_SIZE + 8          ; 6 pushes (48) + 152 + 8(ret) = 208 (16B aligned)
 
     lea     rbx, [rel g_ctx]
+    ; Phase B2: latch the runtime KV-precision selection (set by the
+    ; frontend via g_kv8_mode BEFORE model_init; default 0 = FP32 KV).
+    mov     eax, [rel g_kv8_mode]
+    mov     [rbx + CTX_KV8], eax
 %ifdef BARE_METAL
     mov     r15, rdi                    ; base ptr in physical RAM
     mov     r14, rsi                    ; size
@@ -299,13 +307,35 @@ model_init:
     ALLOC_BUF CTX_BUF_PROMPT, MAX_PROMPT_TOKENS * 4
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
-    ; KV-cache: each is n_layers * max_seq * kv_dim * 4 bytes
+    ; KV-cache sizing depends on the latched precision:
+    ;   FP32: each cache is n_layers * max_seq * kv_dim * 4 bytes, no scales.
+    ;   INT8: each cache is n_layers * max_seq * kv_dim int8 bytes, plus a
+    ;         scale array of n_layers * n_kv_heads * max_seq fp32 values.
+    cmp     dword [rbx + CTX_KV8], 0
+    jne     .kv8_arena
     mov     rax, [rbx + CTX_N_LAYERS]
     imul    rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
     shl     rax, 2
     ALLOC_BUF CTX_BUF_K_CACHE, rax
     ALLOC_BUF CTX_BUF_V_CACHE, rax
+    xor     eax, eax
+    ALLOC_BUF CTX_BUF_K_SCALE, rax
+    ALLOC_BUF CTX_BUF_V_SCALE, rax
+    jmp     .kv_arena_done
+.kv8_arena:
+    mov     rax, [rbx + CTX_N_LAYERS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    ALLOC_BUF CTX_BUF_K_CACHE, rax
+    ALLOC_BUF CTX_BUF_V_CACHE, rax
+    mov     rax, [rbx + CTX_N_LAYERS]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    ALLOC_BUF CTX_BUF_K_SCALE, rax
+    ALLOC_BUF CTX_BUF_V_SCALE, rax
+.kv_arena_done:
 
     ALIGN64 rbp
     mov     [rbx + CTX_ARENA_SIZE], rbp
@@ -325,6 +355,11 @@ model_init:
     add     rcx, 8
     dec     edx
     jnz     .reloc_lp
+    ; Phase B2: the two INT8-KV scale buffers live past the contiguous
+    ; 20-slot range (offsets 400/408); relocate them separately. In FP32
+    ; mode they were allocated with size 0 and are never dereferenced.
+    add     [rbx + CTX_BUF_K_SCALE], rax
+    add     [rbx + CTX_BUF_V_SCALE], rax
 
     ; Precompute exact FP64 RoPE inverse frequencies
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
@@ -629,6 +664,9 @@ transformer_forward:
     mov     [rsp + 120], rax
 
 %if FAST_Q8
+    ; Phase B2: INT8 KV store + attention lives in .kv8_store_fast below.
+    cmp     dword [rbx + CTX_KV8], 0
+    jne     .kv8_store_fast
     ; Head-major contiguous KV layout: cache[l, kv_h, pos, head_dim]
     ; Eliminates 4KB L1D set aliasing & TLB thrashing across timesteps!
     mov     r14, [rbx + CTX_HEAD_DIM]
@@ -674,7 +712,87 @@ transformer_forward:
     or      rdx, rax
     mov     rcx, [rbx + CTX_N_HEADS]
     call    tp_gqa_attn
+    jmp     .att_done
+
+.kv8_store_fast:
+    ; INT8 store, same head-major layout as FP32 but 1 byte/elem:
+    ;   data[l, kv_h, pos, head_dim] int8, scale[l, kv_h, pos] fp32.
+    ; base8 (data byte offset of layer l) = l * max_seq * kv_dim.
+    mov     rax, [rsp + 16]             ; l
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    mov     rbp, rax                    ; rbp = base8
+    ; scale_base (fp32 element offset of layer l) = l * n_kv_heads * max_seq
+    mov     rax, [rsp + 16]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    mov     r13, rax                    ; r13 = scale_base
+    mov     r14, [rbx + CTX_HEAD_DIM]   ; head_dim (elements = int8 row bytes)
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14                    ; kv_head_stride8 = max_seq * head_dim
+    xor     r12d, r12d                  ; kv_h = 0
+.kv8s_lp:
+    cmp     r12, [rbx + CTX_N_KV_HEADS]
+    jae     .kv8s_done
+    ; data dst = cache + base8 + kv_h*stride8 + pos*head_dim
+    mov     rax, r12
+    imul    rax, r15
+    add     rax, rbp
+    mov     rcx, [rsp + 0]              ; pos
+    imul    rcx, r14
+    add     rax, rcx
+    ; scale dst = scale_buf + (scale_base + kv_h*max_seq + pos) * 4
+    mov     rcx, r12
+    imul    rcx, [rbx + CTX_MAX_SEQ]
+    add     rcx, r13
+    add     rcx, [rsp + 0]
+    shl     rcx, 2
+    ; src = buf_k / buf_v + kv_h * head_dim * 4
+    mov     rdx, r12
+    imul    rdx, r14
+    shl     rdx, 2
+    ; K row
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rsi, [rbx + CTX_BUF_K]
+    add     rsi, rdx
+    push    rax
+    push    rcx
+    push    rdx
+    mov     r8, [rbx + CTX_BUF_K_SCALE]
+    add     r8, rcx
+    mov     rdx, r14                    ; n = head_dim
+    call    kv8_store_row
+    pop     rdx
+    pop     rcx
+    pop     rax
+    ; V row
+    mov     rdi, [rbx + CTX_BUF_V_CACHE]
+    add     rdi, rax
+    mov     rsi, [rbx + CTX_BUF_V]
+    add     rsi, rdx
+    mov     r8, [rbx + CTX_BUF_V_SCALE]
+    add     r8, rcx
+    mov     rdx, r14
+    call    kv8_store_row
+    inc     r12
+    jmp     .kv8s_lp
+.kv8s_done:
+    ; Parallel GQA attention; gqa_attn_range derives the INT8 addressing
+    ; (data + scales) from CTX_KV8 and the layer data base in rdi.
+    mov     rdi, rbp                    ; layer data base8
+    mov     rsi, [rsp + 0]              ; pos
+    mov     edx, [rsp + 116]            ; gqa_ratio (upper 32 bits)
+    shl     rdx, 32
+    mov     eax, [rsp + 112]            ; att_scale float32 bits (lower 32 bits)
+    or      rdx, rax
+    mov     rcx, [rbx + CTX_N_HEADS]
+    call    tp_gqa_attn
+    jmp     .att_done
 %else
+    ; Phase B2: INT8 KV store + attention lives in .kv8_legacy below.
+    cmp     dword [rbx + CTX_KV8], 0
+    jne     .kv8_legacy
     ; Legacy layout: cache[l, pos, kv_h, head_dim]
     mov     rcx, [rsp + 0]              ; pos
     imul    rcx, [rbx + CTX_KV_DIM]
@@ -799,6 +917,173 @@ transformer_forward:
 .head_next:
     inc     r12
     jmp     .head_lp
+
+.kv8_legacy:
+    ; INT8 store, legacy layout: data[l, pos, kv_h, head_dim] int8,
+    ; scale[l, pos, kv_h] fp32. base8 = l * max_seq * kv_dim (kept at
+    ; [rsp + 128]); scale_base = l * max_seq * n_kv_heads.
+    mov     rax, [rsp + 16]             ; l
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    mov     [rsp + 128], rax            ; base8
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    xor     r12d, r12d                  ; kv_h = 0
+.kv8l_store_lp:
+    cmp     r12, [rbx + CTX_N_KV_HEADS]
+    jae     .kv8l_store_done
+    ; data dst = cache + base8 + pos*kv_dim + kv_h*head_dim
+    mov     rax, [rsp + 0]              ; pos
+    imul    rax, [rbx + CTX_KV_DIM]
+    add     rax, [rsp + 128]
+    mov     rcx, r12
+    imul    rcx, r14
+    add     rax, rcx
+    ; scale dst = scale_buf + ((l*max_seq + pos)*n_kv_heads + kv_h) * 4
+    mov     rcx, [rsp + 16]
+    imul    rcx, [rbx + CTX_MAX_SEQ]
+    add     rcx, [rsp + 0]
+    imul    rcx, [rbx + CTX_N_KV_HEADS]
+    add     rcx, r12
+    shl     rcx, 2
+    ; src = buf_k / buf_v + kv_h * head_dim * 4
+    mov     rdx, r12
+    imul    rdx, r14
+    shl     rdx, 2
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rsi, [rbx + CTX_BUF_K]
+    add     rsi, rdx
+    push    rax
+    push    rcx
+    push    rdx
+    mov     r8, [rbx + CTX_BUF_K_SCALE]
+    add     r8, rcx
+    mov     rdx, r14
+    call    kv8_store_row
+    pop     rdx
+    pop     rcx
+    pop     rax
+    mov     rdi, [rbx + CTX_BUF_V_CACHE]
+    add     rdi, rax
+    mov     rsi, [rbx + CTX_BUF_V]
+    add     rsi, rdx
+    mov     r8, [rbx + CTX_BUF_V_SCALE]
+    add     r8, rcx
+    mov     rdx, r14
+    call    kv8_store_row
+    inc     r12
+    jmp     .kv8l_store_lp
+.kv8l_store_done:
+
+    ; GQA attention over INT8 cache (single-threaded legacy path)
+    xor     r12d, r12d                  ; h = 0
+.head_lp8:
+    cmp     r12, [rbx + CTX_N_HEADS]
+    jae     .att_done
+    ; kv_h = h / gqa_ratio; r13 = kv_h * head_dim (byte off within a row)
+    mov     eax, r12d
+    xor     edx, edx
+    div     dword [rsp + 116]
+    mov     r13, rax
+    imul    r13, [rbx + CTX_HEAD_DIM]
+    ; scale element base for (t=0, kv_h): (l*max_seq)*n_kv_heads + kv_h
+    mov     rcx, [rsp + 16]
+    imul    rcx, [rbx + CTX_MAX_SEQ]
+    imul    rcx, [rbx + CTX_N_KV_HEADS]
+    add     rcx, rax                    ; rax still = kv_h
+    shl     rcx, 2
+    mov     [rsp + 120], rcx            ; reuse local: kv8 scale byte base
+    ; q_head = buf_q + h * head_dim * 4
+    mov     rax, r12
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    mov     r14, [rbx + CTX_BUF_Q]
+    add     r14, rax
+    ; Scores[0..pos]: kv8_dot(q_head, k_row(t)) * k_scale(t) * att_scale
+    mov     r15, [rbx + CTX_BUF_K_CACHE]
+    add     r15, [rsp + 128]            ; base8
+    add     r15, r13                    ; k_ptr for t = 0
+    mov     rbp, [rbx + CTX_KV_DIM]     ; step per t = kv_dim int8 bytes
+    mov     r10, [rbx + CTX_BUF_K_SCALE]
+    add     r10, [rsp + 120]            ; k_scale ptr for t = 0
+    xor     ecx, ecx                    ; t = 0
+    mov     r11, [rbx + CTX_BUF_ATT_SCR]
+.score_lp8:
+    cmp     rcx, [rsp + 0]
+    ja      .scores_done8
+    push    rcx
+    push    r11
+    push    r10
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    call    kv8_dot                     ; xmm0 = sum(q[i] * k_i8[i])
+    pop     r10
+    pop     r11
+    pop     rcx
+    vmulss  xmm0, xmm0, [r10]           ; * k_scale[t]
+    vmulss  xmm0, xmm0, [rsp + 112]     ; * att_scale
+    vmovss  [r11 + rcx*4], xmm0
+    add     r15, rbp
+    mov     rax, [rbx + CTX_N_KV_HEADS]
+    shl     rax, 2
+    add     r10, rax                    ; scale step per t = n_kv_heads * 4
+    inc     rcx
+    jmp     .score_lp8
+.scores_done8:
+    mov     rdi, [rbx + CTX_BUF_ATT_SCR]
+    mov     rsi, [rsp + 0]
+    inc     rsi
+    call    softmax_avx2
+    ; Zero att_head = buf_att_out + h * head_dim * 4
+    mov     rax, r12
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    mov     r14, [rbx + CTX_BUF_ATT_OUT]
+    add     r14, rax
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 2
+    vxorps  ymm0, ymm0, ymm0
+    xor     eax, eax
+.zero_att8:
+    cmp     rax, rcx
+    jae     .val_accum8
+    vmovups [r14 + rax], ymm0
+    add     rax, 32
+    jmp     .zero_att8
+.val_accum8:
+    ; att_head += prob[t] * v_scale[t] * v_row(t)
+    mov     r15, [rbx + CTX_BUF_V_CACHE]
+    add     r15, [rsp + 128]
+    add     r15, r13
+    mov     r10, [rbx + CTX_BUF_V_SCALE]
+    add     r10, [rsp + 120]
+    xor     ecx, ecx
+    mov     r11, [rbx + CTX_BUF_ATT_SCR]
+.val_lp8:
+    cmp     rcx, [rsp + 0]
+    ja      .head_next8
+    vmovss  xmm0, [r11 + rcx*4]         ; prob[t]
+    vmulss  xmm0, xmm0, [r10]           ; * v_scale[t]
+    push    rcx
+    push    r11
+    push    r10
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    call    kv8_saxpy                   ; att_head += xmm0 * v_i8[]
+    pop     r10
+    pop     r11
+    pop     rcx
+    add     r15, rbp
+    mov     rax, [rbx + CTX_N_KV_HEADS]
+    shl     rax, 2
+    add     r10, rax
+    inc     rcx
+    jmp     .val_lp8
+.head_next8:
+    inc     r12
+    jmp     .head_lp8
 %endif
 
 .att_done:
@@ -902,13 +1187,15 @@ gqa_attn_range:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 40                     ; 6 pushes(48) + 40 + ret(8) = 96 (16B aligned)
-    ; [rsp + 0]  = layer_kv_base
+    sub     rsp, 56                     ; 6 pushes(48) + 56 + ret(8) = 112 (16B aligned)
+    ; [rsp + 0]  = layer_kv_base (FP32: byte off; INT8: int8 data byte off)
     ; [rsp + 8]  = pos
     ; [rsp + 16] = att_scale (f32)
     ; [rsp + 20] = gqa_ratio (u32)
     ; [rsp + 24] = h1
-    ; [rsp + 32] = kv_head_stride (max_seq * head_dim * 4)
+    ; [rsp + 32] = kv_head_stride (max_seq * head_dim * 4, or * 1 for INT8)
+    ; [rsp + 40] = INT8 only: K scale ptr for current kv_h (t = 0)
+    ; [rsp + 48] = INT8 only: V scale ptr for current kv_h (t = 0)
 
     mov     [rsp + 0], rdi
     mov     [rsp + 8], rsi
@@ -923,6 +1210,12 @@ gqa_attn_range:
     mov     rax, [rbx + CTX_MAX_SEQ]
     imul    rax, rbp
     mov     [rsp + 32], rax             ; kv_head_stride
+    cmp     dword [rbx + CTX_KV8], 0
+    je      .stride_done
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    mov     [rsp + 32], rax             ; INT8: stride = max_seq * head_dim bytes
+.stride_done:
 
     mov     r12, rcx                    ; h = h0
 .h_lp:
@@ -936,6 +1229,22 @@ gqa_attn_range:
     imul    rax, [rsp + 32]
     add     rax, [rsp + 0]
     mov     r13, rax
+
+    ; INT8: scale element offset for (kv_h, t=0) is r13 / head_dim, because
+    ; r13 = (l * n_kv_heads + kv_h) * max_seq * head_dim in data bytes.
+    cmp     dword [rbx + CTX_KV8], 0
+    je      .scale_done
+    mov     rax, r13
+    xor     edx, edx
+    div     qword [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    mov     rcx, [rbx + CTX_BUF_K_SCALE]
+    add     rcx, rax
+    mov     [rsp + 40], rcx
+    mov     rcx, [rbx + CTX_BUF_V_SCALE]
+    add     rcx, rax
+    mov     [rsp + 48], rcx
+.scale_done:
 
     ; q_head = buf_q + h * head_bytes
     mov     rax, r12
@@ -953,6 +1262,8 @@ gqa_attn_range:
     mov     r15, [rbx + CTX_BUF_K_CACHE]
     add     r15, r13
     xor     ecx, ecx
+    cmp     dword [rbx + CTX_KV8], 0
+    jne     .sc_lp8
 .sc_lp:
     cmp     rcx, [rsp + 8]
     ja      .sc_done
@@ -998,6 +1309,8 @@ gqa_attn_range:
     mov     r15, [rbx + CTX_BUF_V_CACHE]
     add     r15, r13
     xor     ecx, ecx
+    cmp     dword [rbx + CTX_KV8], 0
+    jne     .v_lp8
 .v_lp:
     cmp     rcx, [rsp + 8]
     ja      .h_next
@@ -1018,8 +1331,45 @@ gqa_attn_range:
     inc     r12
     jmp     .h_lp
 
+.sc_lp8:
+    cmp     rcx, [rsp + 8]
+    ja      .sc_done
+    push    rcx
+    push    r11
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    call    kv8_dot                     ; xmm0 = sum(q[i] * k_i8[i])
+    pop     r11
+    pop     rcx
+    mov     rax, [rsp + 40]             ; K scale ptr for this kv_h
+    vmulss  xmm0, xmm0, [rax + rcx*4]   ; * k_scale[t]
+    vmulss  xmm0, xmm0, [rsp + 16]      ; * att_scale
+    vmovss  [r11 + rcx*4], xmm0
+    add     r15, [rbx + CTX_HEAD_DIM]   ; int8 row step = head_dim bytes
+    inc     rcx
+    jmp     .sc_lp8
+
+.v_lp8:
+    cmp     rcx, [rsp + 8]
+    ja      .h_next
+    vmovss  xmm0, [r11 + rcx*4]         ; prob[t]
+    mov     rax, [rsp + 48]             ; V scale ptr for this kv_h
+    vmulss  xmm0, xmm0, [rax + rcx*4]   ; * v_scale[t]
+    push    rcx
+    push    r11
+    mov     rdi, r14                    ; att_head
+    mov     rsi, r15
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    call    kv8_saxpy                   ; att_head += xmm0 * v_i8[]
+    pop     r11
+    pop     rcx
+    add     r15, [rbx + CTX_HEAD_DIM]
+    inc     rcx
+    jmp     .v_lp8
+
 .h_done:
-    add     rsp, 40
+    add     rsp, 56
     pop     r15
     pop     r14
     pop     r13
@@ -1029,10 +1379,188 @@ gqa_attn_range:
     ret
 %endif
 
+; ============================================================================
+; Phase B2: INT8 KV-cache kernels (per-row symmetric quantization).
+; A cache row is head_dim int8 values plus one fp32 scale (stored in the
+; separate scale arrays). Dequantized value = int8 * scale.
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; void kv8_store_row(int8 *dst /*rdi*/, const float *src /*rsi*/,
+;                    uint64 n /*rdx*/, float *scale_out /*r8*/)
+; scale = amax(src)/127 (0 if amax == 0); dst[i] = round(src[i]/scale),
+; saturated to [-127, 127] by the saturating packs / scalar clamp.
+; Clobbers: rax, rcx, ymm0, ymm1, ymm4, ymm5. Preserves rdi/rsi/rdx/r8.
+; ----------------------------------------------------------------------------
+kv8_store_row:
+    ; Pass 1: amax |src|
+    vxorps  ymm4, ymm4, ymm4
+    xor     eax, eax
+.amax_lp:
+    mov     rcx, rdx
+    sub     rcx, rax
+    cmp     rcx, 8
+    jb      .amax_reduce
+    vmovups ymm0, [rsi + rax*4]
+    vandps  ymm0, ymm0, [rel f32_abs_mask8]  ; |x| = clear the sign bit
+    vmaxps  ymm4, ymm4, ymm0
+    add     rax, 8
+    jmp     .amax_lp
+.amax_reduce:
+    vextractf128 xmm1, ymm4, 1
+    vmaxps  xmm4, xmm4, xmm1
+    vshufps xmm1, xmm4, xmm4, 0x4E
+    vmaxps  xmm4, xmm4, xmm1
+    vshufps xmm1, xmm4, xmm4, 0xB1
+    vmaxps  xmm4, xmm4, xmm1            ; xmm4[0] = vector amax
+.at_lp:
+    cmp     rax, rdx
+    jae     .amax_done
+    vmovss  xmm0, [rsi + rax*4]
+    vandps  xmm0, xmm0, [rel f32_abs_mask]
+    vmaxss  xmm4, xmm4, xmm0
+    inc     rax
+    jmp     .at_lp
+.amax_done:
+    vxorps  xmm5, xmm5, xmm5            ; inv = 0
+    vxorps  xmm6, xmm6, xmm6            ; scale = 0
+    vxorps  xmm0, xmm0, xmm0
+    vcomiss xmm4, xmm0
+    je      .store_scale                ; amax == 0: scale 0, inv 0 -> zeros
+    vmovss  xmm6, [rel kv8_127f]
+    vdivss  xmm5, xmm6, xmm4            ; inv = 127 / amax
+    vdivss  xmm6, xmm4, xmm6            ; scale = amax / 127
+.store_scale:
+    vmovss  [r8], xmm6
+    vbroadcastss ymm5, xmm5
+    ; Pass 2: quantize (8-wide via self-packing, scalar tail)
+    xor     eax, eax
+.q8_lp:
+    mov     rcx, rdx
+    sub     rcx, rax
+    cmp     rcx, 8
+    jb      .q_tail
+    vmovups ymm0, [rsi + rax*4]
+    vmulps  ymm0, ymm0, ymm5
+    vcvtps2dq ymm0, ymm0                ; 8 x int32 (round-to-nearest-even)
+    vextractf128 xmm1, ymm0, 1
+    vpackssdw xmm0, xmm0, xmm0          ; int16 [v0..v3, v0..v3]
+    vpacksswb xmm0, xmm0, xmm0          ; int8  [v0..v3, ...]
+    vmovd   [rdi + rax], xmm0           ; store v0..v3
+    vpackssdw xmm1, xmm1, xmm1
+    vpacksswb xmm1, xmm1, xmm1
+    vmovd   [rdi + rax + 4], xmm1       ; store v4..v7
+    add     rax, 8
+    jmp     .q8_lp
+.q_tail:
+.qt_lp:
+    cmp     rax, rdx
+    jae     .q_done
+    vmovss  xmm0, [rsi + rax*4]
+    vmulss  xmm0, xmm0, xmm5
+    vcvtss2si ecx, xmm0
+    cmp     ecx, 127
+    jle     .qc1
+    mov     ecx, 127
+.qc1:
+    cmp     ecx, -127
+    jge     .qc2
+    mov     ecx, -127
+.qc2:
+    mov     [rdi + rax], cl
+    inc     rax
+    jmp     .qt_lp
+.q_done:
+    ret
+
+; ----------------------------------------------------------------------------
+; float kv8_dot(const float *q /*rdi*/, const int8 *k /*rsi*/, uint64 n /*rdx*/)
+; Returns sum(q[i] * (float)k[i]) in xmm0 (caller multiplies by row scale).
+; Clobbers: rax, rcx, ymm0-ymm2. Preserves rdi/rsi/rdx.
+; ----------------------------------------------------------------------------
+kv8_dot:
+    vxorps  ymm2, ymm2, ymm2            ; accumulator
+    xor     eax, eax
+.d8_lp:
+    mov     rcx, rdx
+    sub     rcx, rax
+    cmp     rcx, 8
+    jb      .d_reduce
+    vpmovsxbd ymm0, qword [rsi + rax]   ; 8 int8 -> 8 int32
+    vcvtdq2ps ymm0, ymm0
+    vmovups ymm1, [rdi + rax*4]
+    vfmadd231ps ymm2, ymm1, ymm0        ; acc += q * k
+    add     rax, 8
+    jmp     .d8_lp
+.d_reduce:
+    vextractf128 xmm1, ymm2, 1
+    vaddps  xmm2, xmm2, xmm1
+    vshufps xmm1, xmm2, xmm2, 0x4E
+    vaddps  xmm2, xmm2, xmm1
+    vshufps xmm1, xmm2, xmm2, 0xB1
+    vaddps  xmm2, xmm2, xmm1            ; xmm2[0] = vector dot
+.dt_lp:
+    cmp     rax, rdx
+    jae     .d_done
+    movsx   ecx, byte [rsi + rax]
+    vcvtsi2ss xmm0, xmm0, ecx
+    vmulss  xmm0, xmm0, [rdi + rax*4]
+    vaddss  xmm2, xmm2, xmm0
+    inc     rax
+    jmp     .dt_lp
+.d_done:
+    vmovaps xmm0, xmm2
+    ret
+
+; ----------------------------------------------------------------------------
+; void kv8_saxpy(float *out /*rdi*/, const int8 *v /*rsi*/, uint64 n /*rdx*/,
+;                float coef /*xmm0*/)
+; out[i] += coef * (float)v[i]  (coef already includes the row scale).
+; Clobbers: rax, rcx, ymm1-ymm3. Preserves rdi/rsi/rdx.
+; ----------------------------------------------------------------------------
+kv8_saxpy:
+    vbroadcastss ymm3, xmm0
+    xor     eax, eax
+.s8_lp:
+    mov     rcx, rdx
+    sub     rcx, rax
+    cmp     rcx, 8
+    jb      .s_tail
+    vpmovsxbd ymm1, qword [rsi + rax]
+    vcvtdq2ps ymm1, ymm1
+    vmulps  ymm1, ymm1, ymm3
+    vmovups ymm2, [rdi + rax*4]
+    vaddps  ymm2, ymm2, ymm1
+    vmovups [rdi + rax*4], ymm2
+    add     rax, 8
+    jmp     .s8_lp
+.s_tail:
+.st_lp:
+    cmp     rax, rdx
+    jae     .s_done
+    movsx   ecx, byte [rsi + rax]
+    vcvtsi2ss xmm1, xmm1, ecx
+    vmulss  xmm1, xmm1, xmm0
+    vmovss  xmm2, [rdi + rax*4]
+    vaddss  xmm2, xmm2, xmm1
+    vmovss  [rdi + rax*4], xmm2
+    inc     rax
+    jmp     .st_lp
+.s_done:
+    ret
+
 section .rodata
 align 4
 t_one: dd 1.0
+kv8_127f: dd 127.0
+f32_abs_mask: dd 0x7FFFFFFF
+align 32
+f32_abs_mask8: times 8 dd 0x7FFFFFFF
 
 section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
+; Phase B2: frontend-set KV precision selector, read once by model_init.
+; 0 = FP32 KV cache (default), 1 = INT8 KV cache. NOT part of .asmbin.
+g_kv8_mode: resd 1
+            resd 1

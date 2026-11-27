@@ -16,6 +16,7 @@ default rel
 %include "os_constants.inc"
 
 extern g_ctx
+extern g_kv8_mode
 extern g_mb_magic
 extern g_mb_info
 extern g_has_avx2_fma
@@ -103,6 +104,7 @@ kernel_main:
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
     mov     qword [rel opt_model], 0    ; Phase A: cmdline model=N (0-based module index)
+    mov     dword [rel opt_kv8], 0      ; Phase B2: cmdline kv=int8 (default FP32 KV)
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
@@ -186,6 +188,9 @@ kernel_main:
     mov     [rel g_active_cores], rax
 
     ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
+    ; Phase B2: latch the cmdline KV precision into the engine selector
+    mov     eax, [rel opt_kv8]
+    mov     [rel g_kv8_mode], eax
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
     mov     rdx, [rel opt_ctx_len]      ; max_seq_override
@@ -549,7 +554,9 @@ select_model_module:
 ;           + head_dim*8 (RoPE inv_freq/cos/sin)
 ;           + (MAX_PROMPT_TOKENS + MAX_GEN_TOKENS)*4 (token buffers)
 ;           + 4 KiB alignment slop (each buffer is 64B-aligned there)
-;   KV cache = 2 * n_layers * max_seq * kv_dim * 4 (FP32 K and V)
+;   KV cache = 2 * n_layers * max_seq * kv_dim * 4 (FP32 K and V), or with
+;   cmdline kv=int8: 2 * n_layers * max_seq * kv_dim bytes of INT8 data
+;   plus 2 * n_layers * max_seq * n_kv_heads * 4 bytes of fp32 scales
 ;   plus a flat 64 MiB safety margin for the other arena consumers
 ;   (thread-pool stacks in threads.asm) and rounding. It is an estimate,
 ;   deliberately on the high side: the real arena is computed exactly by
@@ -635,11 +642,26 @@ check_model_fits:
     add     rcx, 4096                   ; 64B-alignment slop for ~20 buffers
 
     ; KV cache (dominant term for large models)
+    cmp     dword [rel opt_kv8], 0
+    jne     .kv8_kv
     mov     rax, [rel fit_layers]
     imul    rax, [rel fit_seq]
     imul    rax, [rel fit_kv_dim]
-    shl     rax, 3                      ; 2 * layers * seq * kv_dim * 4
+    shl     rax, 3                      ; 2 * layers * seq * kv_dim * 4 (FP32)
     add     rcx, rax
+    jmp     .kv_done
+.kv8_kv:
+    mov     rax, [rel fit_layers]
+    imul    rax, [rel fit_seq]
+    imul    rax, [rel fit_kv_dim]
+    shl     rax, 1                      ; 2 caches * 1 byte/elem (INT8 data)
+    add     rcx, rax
+    mov     rax, [rel fit_layers]
+    imul    rax, [rel fit_seq]
+    imul    rax, [rel fit_kv_heads]
+    shl     rax, 3                      ; 2 * layers * seq * kv_heads * 4 (fp32 scales)
+    add     rcx, rax
+.kv_done:
 
     add     rcx, 64 * 1024 * 1024       ; safety margin (see header comment)
     mov     [rel fit_arena], rcx
@@ -1308,6 +1330,7 @@ read_cpu_brand:
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
 ;   print_tokens=0|1, temp=F, topp=F, seed=N
 ;   model=N (Phase A: 0-based Multiboot module index of the .asmbin model)
+;   kv=int8|fp32 (Phase B2: KV cache precision, default fp32)
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1553,10 +1576,24 @@ parse_cmdline:
     lea     rsi, [rel key_model]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_kv
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_model], rax
+    jmp     .tok_lp
+
+.chk_kv:
+    ; Phase B2: kv=int8 selects the INT8 KV cache; kv=fp32 (or anything
+    ; else) keeps the default FP32 KV cache.
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_kv]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_int8]
+    call    str_eq
+    mov     [rel opt_kv8], eax          ; str_eq returns 1 iff value=="int8"
     jmp     .tok_lp
 
 .done:
@@ -1643,6 +1680,8 @@ key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
 key_model:        db "model", 0
+key_kv:           db "kv", 0
+val_int8:         db "int8", 0
 
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
@@ -1692,6 +1731,7 @@ opt_topp:         resd 1
 opt_think:        resd 1
 opt_raw:          resd 1
 opt_single_turn:  resd 1
+opt_kv8:          resd 1                ; Phase B2: cmdline kv=int8
 opt_shutdown:     resd 1
 opt_print_toks:   resd 1
 opt_has_prompt:   resd 1

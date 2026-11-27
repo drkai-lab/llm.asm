@@ -166,4 +166,11 @@
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
 %define CTX_LM_HEAD_PTR     384         ; v3: lm_head section ptr, 0 = tied (use CTX_EMB_PTR)
 %define CTX_QUANT           392         ; uint32: QUANT_* from v3 header (0 for v1/v2)
-%define CTX_SIZE            400
+; Phase B2: INT8 KV cache (runtime-selected, .asmbin format unchanged).
+; CTX_KV8 = 1 -> K/V caches hold per-(layer, kv_head, pos) rows of int8
+; head_dim values plus one fp32 scale per row (in CTX_BUF_K/V_SCALE).
+; CTX_KV8 = 0 -> legacy FP32 caches. Set via g_kv8_mode before model_init.
+%define CTX_KV8             396         ; uint32: 0 = FP32 KV, 1 = INT8 KV
+%define CTX_BUF_K_SCALE     400         ; int8-KV only: fp32 scales [l][kv_h][pos]
+%define CTX_BUF_V_SCALE     408         ; int8-KV only: fp32 scales [l][kv_h][pos]
+%define CTX_SIZE            416

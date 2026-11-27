@@ -11,6 +11,7 @@ default rel
 %include "constants.inc"
 
 extern g_ctx
+extern g_kv8_mode
 extern sys_openat_wr
 extern sys_close
 extern sys_write_all
@@ -132,13 +133,23 @@ _start:
     lea     rsi, [rel flg_c]
     call    str_eq
     test    eax, eax
-    jz      .chk_think
+    jz      .chk_kv8
     inc     rbx
     cmp     rbx, r12
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_ctx_len], rax
+    jmp     .arg_next
+
+.chk_kv8:
+    ; Phase B2: -kv8 selects the INT8 KV cache (default: FP32 KV)
+    mov     rdi, r14
+    lea     rsi, [rel flg_kv8]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_think
+    mov     dword [rel g_kv8_mode], 1
     jmp     .arg_next
 
 .chk_think:
@@ -942,6 +953,7 @@ flg_p:          db "-p", 0
 flg_n:          db "-n", 0
 flg_t:          db "-t", 0
 flg_c:          db "-c", 0
+flg_kv8:        db "-kv8", 0
 flg_think:      db "--think", 0
 flg_raw:        db "--raw", 0
 flg_tokens:     db "--tokens", 0
@@ -993,6 +1005,7 @@ msg_usage:
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
     db "  -t <threads>         Thread count (default: 32)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
+    db "  -kv8                 Use INT8 KV cache (default: FP32 KV cache)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
     db "  --raw                Do not wrap prompt in Qwen3 chat template", 10
