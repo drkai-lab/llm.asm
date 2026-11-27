@@ -335,6 +335,21 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         if quant_id == QUANT_Q4_0:
             return quantize_matrix_q4_0(mat)
         return quantize_matrix_q8_0_row_split(mat, scale_dtype=scale_dtype)
+
+    def write_quantized(out_f, mat: np.ndarray) -> None:
+        # Q4_0 blocks are independent per 32 values, so quantizing row
+        # chunks and concatenating is byte-identical to quantizing the
+        # whole matrix at once -- but avoids several full-size float32
+        # temporaries. Whole-matrix Q4_0 quantization of an 8B embed /
+        # lm_head (151936x4096 f32 = 2.5 GiB) peaks above 7 GiB and gets
+        # OOM-killed on small machines; chunked peaks at the input plus
+        # one chunk of workspace. Q8_0 keeps the legacy single-shot path.
+        if quant_id == QUANT_Q4_0:
+            rows_per_chunk = 2048
+            for s in range(0, mat.shape[0], rows_per_chunk):
+                out_f.write(quantize_matrix_q4_0(mat[s:s + rows_per_chunk]))
+        else:
+            out_f.write(quantize(mat))
     with open(os.path.join(model_dir, "config.json"), "r") as f:
         cfg = json.load(f)
 
@@ -379,7 +394,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
             del lmh
         print(f"Quantizing embed_tokens {emb.shape} -> {quant} (scale_dtype={scale_dtype}, v{version})...")
-        out.write(quantize(emb))
+        write_quantized(out, emb)
         del emb
 
         # 3. Transformer layers (fixed 64-byte aligned stride)
@@ -419,7 +434,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                 pad64(out)
                 mat = store.read_f32(name)
                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
-                out.write(quantize(mat))
+                write_quantized(out, mat)
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start
@@ -451,7 +466,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                 src = "model.embed_tokens.weight (tied copy)"
             assert lmh.shape == (vocab_size, dim), f"Unexpected lm_head shape {lmh.shape}"
             print(f"Quantizing lm_head {lmh.shape} -> {quant} (untied, from {src})...")
-            out.write(quantize(lmh))
+            write_quantized(out, lmh)
             del lmh
 
         file_size = pad64(out)
