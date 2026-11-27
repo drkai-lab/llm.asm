@@ -42,10 +42,17 @@ global g_arena_used_mb
 
 ; ----------------------------------------------------------------------------
 ; int64 mem_init(const void *mbi in rdi, uint64 mod_start in rsi, uint64 mod_end in rdx)
-; Finds the largest usable RAM region below 0xF0000000 (3.75 GiB, strictly
-; inside our 4 GiB identity map and below Local APIC MMIO) that does NOT
-; overlap [0, kernel_end) or [mod_start, mod_end).
+; Finds the largest usable RAM region below 64 GiB (the limit of the Phase A
+; identity map in boot.asm) that does NOT overlap [0, kernel_end) or
+; [mod_start, mod_end).
 ; Returns 0 on success, -1 if no usable heap found.
+;
+; Phase A (kai fork): upstream clamped the heap to below 0xF0000000
+; (3.75 GiB) because the identity map ended at 4 GiB. With the map extended
+; to 64 GiB the clamp is now the 64 GiB map limit. Multiboot mmap type-1
+; (usable RAM) regions never include the Local APIC / IOAPIC MMIO window
+; (0xFE000000.. is reported reserved), so no sub-4 GiB clamp is needed to
+; stay clear of MMIO.
 ; ----------------------------------------------------------------------------
 mem_init:
     push    rbx
@@ -105,12 +112,12 @@ mem_init:
     add     [rel total_ram_bytes], r9
     lea     r9,  [r8 + r9]              ; region end = start + length
 
-    ; Clamp to [min_floor, 0xF0000000)
+    ; Clamp to [min_floor, 64 GiB) — the Phase A identity-map limit
     cmp     r8, r14
     jae     .s_ok
     mov     r8, r14
 .s_ok:
-    mov     rax, 0xF0000000
+    mov     rax, 0x1000000000           ; 64 GiB
     cmp     r9, rax
     jbe     .e_ok
     mov     r9, rax
@@ -176,7 +183,7 @@ mem_init:
     shl     rax, 10                     ; bytes above 1 MiB
     lea     r9, [rax + 0x00100000]
     mov     [rel total_ram_bytes], r9
-    mov     rax, 0xF0000000
+    mov     rax, 0x1000000000           ; 64 GiB identity-map limit (Phase A)
     cmp     r9, rax
     jbe     .fb_eok
     mov     r9, rax

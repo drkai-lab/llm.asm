@@ -21,6 +21,8 @@ extern g_mb_info
 extern g_has_avx2_fma
 extern g_tsc_mhz
 extern g_total_ram_mb
+extern g_heap_base
+extern g_heap_end
 extern g_arena_used_mb
 extern g_smp_total_cpus
 extern g_smp_online_cpus
@@ -100,6 +102,7 @@ kernel_main:
     mov     dword [rel opt_single_turn], 0
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
+    mov     qword [rel opt_model], 0    ; Phase A: cmdline model=N (0-based module index)
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
@@ -137,11 +140,19 @@ kernel_main:
     test    eax, eax
     jz      .err_no_module
 
-    mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
-    mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
-    mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
-    cmp     r14, r13
-    jbe     .err_no_module
+    ; Phase A: pick one model out of possibly several Multiboot modules.
+    ; cmdline model=N (0-based) chooses the starting candidate; without it
+    ; we start at module 0 exactly like upstream. select_model_module
+    ; validates the ASML magic of each candidate and scans (wrapping once)
+    ; for the first module that is a real .asmbin, so a stray extra module
+    ; (e.g. a config blob) cannot brick the boot.
+    call    select_model_module
+    test    rax, rax
+    jz      .model_selected
+    cmp     rax, 1
+    je      .err_bad_model_idx
+    jmp     .err_bad_magic
+.model_selected:
     mov     [rel g_mod_start], r13
     mov     [rel g_mod_end], r14
     mov     r15, r14
@@ -149,6 +160,7 @@ kernel_main:
     mov     [rel g_mod_size], r15
 
     ; Verify ASML magic in physical RAM before anything else
+    ; (redundant with select_model_module, kept as a cheap sanity gate)
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
 
@@ -159,6 +171,14 @@ kernel_main:
     call    mem_init
     test    rax, rax
     js      .err_oom
+
+    ; Phase A fit check: refuse to boot a model that cannot possibly fit
+    ; (model bytes + estimated arena > installed RAM, or the arena alone
+    ; exceeds the largest free RAM region mem_init just found). Failing
+    ; here with a clear message beats an arena OOM or a wild write later.
+    call    check_model_fits
+    test    rax, rax
+    jnz     .err_too_large
 
     ; 4. Boot all SMP AP cores via Local APIC INIT-SIPI-SIPI + 16-bit trampoline
     mov     rdi, [rel opt_req_threads]
@@ -404,6 +424,9 @@ kernel_main:
 .err_no_module:
     lea     rdi, [rel msg_err_mod]
     jmp     .fatal
+.err_bad_model_idx:
+    lea     rdi, [rel msg_err_model_idx]
+    jmp     .fatal
 .err_bad_magic:
     lea     rdi, [rel msg_err_magic]
     jmp     .fatal
@@ -420,6 +443,245 @@ kernel_main:
     call    console_write_cstr
     call    tp_shutdown
     call    qemu_shutdown
+.fatal_hang:                            ; never fall through after a fatal error
+    cli
+    hlt
+    jmp     .fatal_hang
+
+; Phase A: model-too-large fatal, with the actual numbers (need vs have, MiB)
+; so the user can tell whether to pick a smaller model or add RAM.
+.err_too_large:
+    mov     dil, VGA_ATTR_RED
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_err_large1]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_fit_need_mb]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_err_large2]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_fit_have_mb]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_err_large3]
+    call    write_cstr
+    call    tp_shutdown
+    call    qemu_shutdown
+.too_large_hang:                        ; qemu_shutdown may return on real HW
+    cli
+    hlt
+    jmp     .too_large_hang
+
+; ============================================================================
+; Phase A: Multiboot module (model) selection
+;
+; uint64 select_model_module(void)
+;   In : r12 = Multiboot info ptr, [opt_model] = preferred 0-based index
+;   Out: rax = 0 -> r13 = mod_start, r14 = mod_end, [g_mod_index] = chosen
+;        rax = 1 -> opt_model out of range (>= mods_count)
+;        rax = 2 -> no module carries a valid .asmbin (ASML) header
+;   Scans candidates starting at opt_model, wrapping once, and takes the
+;   first module with end > start and the ASML magic at its base. Without
+;   a model= cmdline opt_model is 0, i.e. exactly the upstream behaviour
+;   (first module), except that a non-.asmbin first module is skipped
+;   instead of aborting the boot.
+; ============================================================================
+select_model_module:
+    mov     ecx, [r12 + MBI_MODS_COUNT] ; rcx = mods_count (zero-extended)
+    mov     esi, [r12 + MBI_MODS_ADDR]  ; rsi = &mb_module_t[0] (phys, < 4 GiB)
+    mov     rdx, [rel opt_model]        ; rdx = start index
+    cmp     rdx, rcx
+    jae     .bad_index
+    mov     r8, rdx                     ; r8 = current index i
+    xor     r9d, r9d                    ; r9 = candidates tried
+.scan:
+    cmp     r9, rcx
+    jae     .none
+    mov     rax, r8
+    shl     rax, 4                      ; mb_module_t is 16 bytes
+    add     rax, rsi
+    mov     r13d, [rax + MB_MOD_START]  ; r13 = candidate start (zero-extended)
+    mov     r14d, [rax + MB_MOD_END]    ; r14 = candidate end
+    cmp     r14, r13
+    jbe     .next                       ; empty module: not a model
+    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
+    je      .found
+.next:
+    inc     r8
+    cmp     r8, rcx
+    jb      .no_wrap
+    xor     r8d, r8d                    ; wrap to module 0 (once: r9 bounds us)
+.no_wrap:
+    inc     r9
+    jmp     .scan
+.found:
+    mov     [rel g_mod_index], r8
+    xor     eax, eax
+    ret
+.bad_index:
+    mov     rax, 1
+    ret
+.none:
+    mov     rax, 2
+    ret
+
+; ============================================================================
+; Phase A: model / RAM fit check
+;
+; uint64 check_model_fits(void)
+;   In : r13 = selected model base (valid ASML header), r15 = model size,
+;        mem_init has run (g_heap_base/g_heap_end/g_total_ram_mb are set)
+;   Out: rax = 0 -> fits; rax = 1 -> too large ([g_fit_need_mb] and
+;        [g_fit_have_mb] describe the failing comparison, in MiB)
+;
+; Arena estimate — mirrors the ALLOC_BUF accounting in model_init
+; (shared/transformer.asm), with the same max_seq rule (cmdline ctx=
+; override wins iff 0 < ctx <= header max_seq_len):
+;   scratch = 2*dim*4 (x, xb)
+;           + (q_dim + kv_dim)*8 (q, k, v projections + attention out)
+;           + n_heads*max_seq*4 (per-head attention scores)
+;           + hidden*8 (gate, up) + vocab*8 (logits, probs)
+;           + maxK + maxK/8 (quantized activation + scales,
+;             maxK = max(hidden_dim, q_dim))
+;           + head_dim*8 (RoPE inv_freq/cos/sin)
+;           + (MAX_PROMPT_TOKENS + MAX_GEN_TOKENS)*4 (token buffers)
+;           + 4 KiB alignment slop (each buffer is 64B-aligned there)
+;   KV cache = 2 * n_layers * max_seq * kv_dim * 4 (FP32 K and V)
+;   plus a flat 64 MiB safety margin for the other arena consumers
+;   (thread-pool stacks in threads.asm) and rounding. It is an estimate,
+;   deliberately on the high side: the real arena is computed exactly by
+;   model_init, and this check only has to keep hopeless boots out.
+;
+; Two comparisons, either one vetoes the boot:
+;   1. arena_est <= largest free RAM region (the mem_init heap): the
+;      bump allocator serves the whole arena from that single region.
+;   2. model_size + arena_est <= total usable RAM (sum of Multiboot mmap
+;      type-1 lengths, via g_total_ram_mb): the model sits zero-copy in
+;      RAM next to the arena, so both must coexist in installed memory.
+;      (Kernel image, page tables and stacks also live in RAM; the
+;      64 MiB margin above is what covers them in this approximation.)
+; ============================================================================
+check_model_fits:
+    ; Load header dimensions into scratch slots
+    mov     eax, [r13 + HDR_DIM]
+    mov     [rel fit_dim], rax
+    mov     eax, [r13 + HDR_HIDDEN_DIM]
+    mov     [rel fit_hidden], rax
+    mov     eax, [r13 + HDR_N_LAYERS]
+    mov     [rel fit_layers], rax
+    mov     eax, [r13 + HDR_N_HEADS]
+    mov     [rel fit_heads], rax
+    mov     eax, [r13 + HDR_N_KV_HEADS]
+    mov     [rel fit_kv_heads], rax
+    mov     eax, [r13 + HDR_HEAD_DIM]
+    mov     [rel fit_head_dim], rax
+    mov     eax, [r13 + HDR_VOCAB_SIZE]
+    mov     [rel fit_vocab], rax
+    mov     eax, [r13 + HDR_MAX_SEQ_LEN]
+    mov     [rel fit_seq], rax
+
+    ; max_seq: apply the ctx= override with model_init's rule
+    mov     rax, [rel opt_ctx_len]
+    test    rax, rax
+    jz      .seq_ok
+    cmp     rax, [rel fit_seq]
+    ja      .seq_ok
+    mov     [rel fit_seq], rax
+.seq_ok:
+
+    ; q_dim = n_heads * head_dim; kv_dim = n_kv_heads * head_dim
+    mov     rax, [rel fit_heads]
+    imul    rax, [rel fit_head_dim]
+    mov     [rel fit_q_dim], rax
+    mov     rax, [rel fit_kv_heads]
+    imul    rax, [rel fit_head_dim]
+    mov     [rel fit_kv_dim], rax
+
+    ; Accumulate the scratch estimate in rcx
+    xor     ecx, ecx
+    mov     rax, [rel fit_dim]
+    shl     rax, 3                      ; 2 * dim * 4
+    add     rcx, rax
+    mov     rax, [rel fit_q_dim]
+    add     rax, [rel fit_kv_dim]
+    shl     rax, 3                      ; (q_dim + kv_dim) * 8
+    add     rcx, rax
+    mov     rax, [rel fit_heads]
+    imul    rax, [rel fit_seq]
+    shl     rax, 2                      ; n_heads * max_seq * 4
+    add     rcx, rax
+    mov     rax, [rel fit_hidden]
+    shl     rax, 3                      ; hidden * 8 (gate + up)
+    add     rcx, rax
+    mov     rax, [rel fit_vocab]
+    shl     rax, 3                      ; vocab * 8 (logits + probs)
+    add     rcx, rax
+    mov     rax, [rel fit_hidden]       ; maxK = max(hidden, q_dim)
+    cmp     rax, [rel fit_q_dim]
+    jae     .maxk_ok
+    mov     rax, [rel fit_q_dim]
+.maxk_ok:
+    mov     rdx, rax
+    shr     rdx, 3                      ; maxK / 8 (per-block scales)
+    add     rax, rdx
+    add     rcx, rax                    ; xq + xs
+    mov     rax, [rel fit_head_dim]
+    shl     rax, 3                      ; RoPE buffers
+    add     rcx, rax
+    add     rcx, (MAX_PROMPT_TOKENS + MAX_GEN_TOKENS) * 4
+    add     rcx, 4096                   ; 64B-alignment slop for ~20 buffers
+
+    ; KV cache (dominant term for large models)
+    mov     rax, [rel fit_layers]
+    imul    rax, [rel fit_seq]
+    imul    rax, [rel fit_kv_dim]
+    shl     rax, 3                      ; 2 * layers * seq * kv_dim * 4
+    add     rcx, rax
+
+    add     rcx, 64 * 1024 * 1024       ; safety margin (see header comment)
+    mov     [rel fit_arena], rcx
+
+    ; Check 1: arena vs largest free region (mem_init heap)
+    mov     rax, [rel g_heap_end]
+    sub     rax, [rel g_heap_base]
+    cmp     rcx, rax
+    ja      .too_large_arena
+
+    ; Check 2: model + arena vs total usable RAM
+    mov     rax, [rel g_total_ram_mb]
+    shl     rax, 20
+    mov     rdx, r15
+    add     rdx, rcx
+    cmp     rdx, rax
+    ja      .too_large_total
+
+    xor     eax, eax
+    ret
+
+.too_large_arena:
+    mov     rax, rcx
+    add     rax, 0xFFFFF
+    shr     rax, 20
+    mov     [rel g_fit_need_mb], rax    ; need = arena estimate
+    mov     rax, [rel g_heap_end]
+    sub     rax, [rel g_heap_base]
+    shr     rax, 20
+    mov     [rel g_fit_have_mb], rax    ; have = largest free region
+    mov     eax, 1
+    ret
+
+.too_large_total:
+    mov     rax, rdx
+    add     rax, 0xFFFFF
+    shr     rax, 20
+    mov     [rel g_fit_need_mb], rax    ; need = model + arena estimate
+    mov     rax, [rel g_total_ram_mb]
+    mov     [rel g_fit_have_mb], rax    ; have = total usable RAM
+    mov     eax, 1
+    ret
 
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
@@ -1036,6 +1298,7 @@ read_cpu_brand:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
 ;   print_tokens=0|1, temp=F, topp=F, seed=N
+;   model=N (Phase A: 0-based Multiboot module index of the .asmbin model)
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1270,10 +1533,21 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_model
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_model:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_model]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_model], rax
     jmp     .tok_lp
 
 .done:
@@ -1357,6 +1631,7 @@ key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
+key_model:        db "model", 0
 
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
@@ -1364,6 +1639,10 @@ msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+msg_err_model_idx: db "[FATAL] model=N module index out of range (check mods count)", 10, 0
+msg_err_large1: db "[FATAL] Model too large for installed RAM (need ~", 0
+msg_err_large2: db " MiB, have ", 0
+msg_err_large3: db " MiB) - pick a smaller model or add RAM", 10, 0
 
 ; ============================================================================
 ; Kernel State (.bss)
@@ -1373,6 +1652,23 @@ alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1
 g_mod_size:       resq 1
+g_mod_index:      resq 1                ; Phase A: chosen module index
+opt_model:        resq 1                ; Phase A: cmdline model=N
+
+; Phase A fit-check scratch + results
+fit_dim:          resq 1
+fit_hidden:       resq 1
+fit_layers:       resq 1
+fit_heads:         resq 1
+fit_kv_heads:     resq 1
+fit_head_dim:     resq 1
+fit_vocab:        resq 1
+fit_seq:          resq 1
+fit_q_dim:        resq 1
+fit_kv_dim:       resq 1
+fit_arena:        resq 1
+g_fit_need_mb:    resq 1
+g_fit_have_mb:    resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
 

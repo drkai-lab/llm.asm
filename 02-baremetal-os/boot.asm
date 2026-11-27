@@ -4,9 +4,15 @@
 ; Boot sequence:
 ;   1. Multiboot 1 header (0x1BADB002) within first 8 KiB of ELF.
 ;   2. 32-bit _start saves Multiboot magic/info, constructs 4-level page tables
-;      identity-mapping 0..4 GiB with 2 MiB huge pages (UC on 0xFE000000..4GiB
+;      identity-mapping 0..64 GiB with 2 MiB huge pages (UC on 0xFE000000..4GiB
 ;      for Local APIC MMIO), enables PAE + EFER.LME + CR0.PG, loads 64-bit GDT,
 ;      and far-jumps to 64-bit Long Mode.
+;
+;   Phase A (kai fork): the identity map was 0..4 GiB upstream, which capped
+;   usable RAM at 4 GiB no matter how much memory is installed — a >4 GiB
+;   .asmbin model (let alone model + KV arena) could never even be addressed.
+;   Extended to 0..64 GiB (PDPT 64 entries + 64 PD tables) so thx-class
+;   machines (64 GiB RAM) can hold large models entirely in physical RAM.
 ;   3. 64-bit long_mode_start records initial RDTSC, installs minimal exception
 ;      IDT, verifies CPUID AVX2+FMA, enables SSE/AVX/OSXSAVE/XCR0=7/MXCSR, and
 ;      enters kernel_main.
@@ -75,10 +81,10 @@ _start:
     mov     [g_boot_tsc], eax
     mov     [g_boot_tsc + 4], edx
 
-    ; Zero page tables (6 pages = 24 KiB = 6144 dwords)
+    ; Zero page tables (66 pages = 264 KiB: PML4 + PDPT + 64 PD tables)
     mov     edi, pml4_table
     xor     eax, eax
-    mov     ecx, (6 * 4096) / 4
+    mov     ecx, (66 * 4096) / 4
     rep     stosd
 
     ; PML4[0] -> pdpt_table | Present | Writable (0x03)
@@ -86,39 +92,51 @@ _start:
     or      eax, 0x03
     mov     [pml4_table], eax
 
-    ; PDPT[0..3] -> pd_tables[0..3] | Present | Writable (0x03)
+    ; PDPT[0..63] -> pd_tables[0..63] | Present | Writable (0x03)
+    ; (Phase A: was PDPT[0..3] for the old 0..4 GiB map.)
+    mov     edi, pdpt_table
     mov     eax, pd_tables
     or      eax, 0x03
-    mov     [pdpt_table + 0], eax
+    mov     ecx, 64
+.fill_pdpt:
+    mov     [edi], eax
+    mov     dword [edi + 4], 0          ; PD table addrs are all < 4 GiB
     add     eax, 4096
-    mov     [pdpt_table + 8], eax
-    add     eax, 4096
-    mov     [pdpt_table + 16], eax
-    add     eax, 4096
-    mov     [pdpt_table + 24], eax
+    add     edi, 8
+    dec     ecx
+    jnz     .fill_pdpt
 
-    ; Fill all 4 * 512 = 2048 PD entries with 2 MiB huge pages (0..4 GiB)
+    ; Fill all 64 * 512 = 32768 PD entries with 2 MiB huge pages (0..64 GiB)
     ; Entries 0..2031 (0x00000000..0xFDFFFFFF): flags 0x83 (P | RW | PS)
     ; Entries 2032..2047 (0xFE000000..0xFFFFFFFF): flags 0x9B (P | RW | PWT | PCD | PS)
     ;   -> Strong Uncacheable (UC) for Local APIC (0xFEE00000) & IOAPIC MMIO!
+    ;   (MMIO window is unchanged and stays inside the first 4 GiB; every
+    ;    entry at index >= 2048, i.e. >= 4 GiB, uses the normal 0x83 flags.)
+    ; Entries 2048..32767 (4 GiB..64 GiB): flags 0x83 (P | RW | PS)
+    ; Physical addresses exceed 32 bits above 4 GiB, so the PDE high dword
+    ; is tracked in edx (incremented via ADC whenever the low dword wraps).
     mov     edi, pd_tables
-    xor     ebx, ebx                    ; physical address = 0
-    xor     ecx, ecx                    ; entry index = 0..2047
+    xor     ebx, ebx                    ; physical address low 32 bits = 0
+    xor     edx, edx                    ; physical address high 32 bits = 0
+    xor     ecx, ecx                    ; entry index = 0..32767
 .fill_pd:
     mov     eax, ebx
     cmp     ecx, 2032
-    jae     .mmio_flags
-    or      eax, 0x83
-    jmp     .store_pde
-.mmio_flags:
+    jb      .norm_flags
+    cmp     ecx, 2048
+    jae     .norm_flags
     or      eax, 0x9B
+    jmp     .store_pde
+.norm_flags:
+    or      eax, 0x83
 .store_pde:
     mov     [edi], eax
-    mov     dword [edi + 4], 0          ; upper 32 bits = 0 (all < 4 GiB)
+    mov     [edi + 4], edx              ; upper 32 bits of physical address
     add     edi, 8
     add     ebx, 0x00200000             ; +2 MiB
+    adc     edx, 0                      ; carry into high dword at 4 GiB steps
     inc     ecx
-    cmp     ecx, 2048
+    cmp     ecx, 32768
     jb      .fill_pd
 
     ; Load CR3 with PML4 physical address
@@ -396,7 +414,7 @@ section .bss
 alignb 4096
 pml4_table:     resb 4096
 pdpt_table:     resb 4096
-pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
+pd_tables:      resb 64 * 4096          ; 64 x 512 x 2 MiB = 64 GiB identity map (Phase A: was 4 tables / 4 GiB)
 
 alignb 16
 idt64:          resb 32 * 16
