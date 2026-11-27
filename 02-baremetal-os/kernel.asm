@@ -104,6 +104,7 @@ kernel_main:
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
     mov     qword [rel opt_model], 0    ; Phase A: cmdline model=N (0-based module index)
+    mov     qword [rel opt_frags], 1    ; Fragmented model: cmdline frags=N (default 1)
     mov     dword [rel opt_kv8], 0      ; Phase B2: cmdline kv=int8 (default FP32 KV)
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
@@ -166,10 +167,22 @@ kernel_main:
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
 
+    ; Fragmented model support: a .asmbin past ~2 GiB cannot be loaded by
+    ; GRUB as one Multiboot module, so mkiso.sh may split it into frags=N
+    ; consecutive modules (the selected model module is fragment 0).
+    ; resolve_fragments validates the set, computes the total model size
+    ; (r15) and the reserved span [g_frag_span_start, g_frag_span_end)
+    ; covering every fragment, so mem_init keeps the heap clear of all
+    ; of them (not just fragment 0).
+    call    resolve_fragments
+    test    rax, rax
+    jnz     .err_frag_count
+    mov     [rel g_mod_size], r15       ; total across all fragments
+
     ; 3. Initialize bare-metal physical memory bump allocator
     mov     rdi, r12
-    mov     rsi, r13
-    mov     rdx, r14
+    mov     rsi, [rel g_frag_span_start]
+    mov     rdx, [rel g_frag_span_end]
     call    mem_init
     test    rax, rax
     js      .err_oom
@@ -181,6 +194,18 @@ kernel_main:
     call    check_model_fits
     test    rax, rax
     jnz     .err_too_large
+
+    ; Fragmented model: compact the fragments in place inside their
+    ; reserved span, so the model becomes one contiguous image starting
+    ; at fragment 0's base (r13 unchanged). No heap memory is needed for
+    ; the assembled copy — with a >2 GiB model a separate copy plus the
+    ; fragments plus the arena would not fit in real RAM budgets.
+    cmp     qword [rel g_frag_count], 1
+    je      .model_contiguous
+    call    assemble_fragments
+    lea     r14, [r13 + r15]            ; assembled end = base + total size
+    mov     [rel g_mod_end], r14
+.model_contiguous:
 
     ; 4. Boot all SMP AP cores via Local APIC INIT-SIPI-SIPI + 16-bit trampoline
     mov     rdi, [rel opt_req_threads]
@@ -432,6 +457,9 @@ kernel_main:
 .err_bad_model_idx:
     lea     rdi, [rel msg_err_model_idx]
     jmp     .fatal
+.err_frag_count:
+    lea     rdi, [rel msg_err_frags]
+    jmp     .fatal
 .err_bad_magic:
     lea     rdi, [rel msg_err_magic]
     jmp     .fatal
@@ -534,6 +562,144 @@ select_model_module:
     ret
 
 ; ============================================================================
+; Fragmented model support (cmdline frags=N, default 1)
+;
+; GRUB cannot load a single Multiboot module much past 2 GiB ("premature
+; end of file" on a 2.4 GiB Qwen3-4B module), so mkiso.sh can split one
+; .asmbin into N consecutive modules. The module chosen by
+; select_model_module is fragment 0; fragments 1..N-1 are the modules
+; immediately after it in the Multiboot module list.
+;
+; uint64 resolve_fragments(void)
+;   In : r12 = Multiboot info ptr, r13/r14 = fragment 0 [start, end),
+;        [g_mod_index] = fragment 0 index, [opt_frags] = requested count
+;   Out: rax = 0 -> r15 = total model size (sum of fragment sizes),
+;             [g_frag_count] = effective count,
+;             [g_frag_span_start]/[g_frag_span_end] = reserved span
+;             covering all fragments (== fragment 0's range when N == 1)
+;        rax = 1 -> frags=N asks for modules that do not exist, a
+;             fragment is empty, or the fragments are not in strictly
+;             ascending, non-overlapping address order
+;   Preserves r12, r13, r14.
+;
+; The ascending-order requirement is what makes the in-place compaction
+; in assemble_fragments safe; GRUB loads modules in list order at
+; increasing addresses, so this holds for any mkiso.sh-produced ISO.
+; ============================================================================
+resolve_fragments:
+    mov     rax, [rel opt_frags]
+    test    rax, rax
+    jnz     .cnt_ok
+    mov     rax, 1                      ; frags=0 is meaningless: treat as 1
+.cnt_ok:
+    mov     [rel g_frag_count], rax
+    mov     [rel g_frag_span_start], r13
+    mov     [rel g_frag_span_end], r14
+    mov     r15, r14
+    sub     r15, r13                    ; total = fragment 0 size
+    cmp     rax, 1
+    je      .ok
+
+    mov     ecx, [r12 + MBI_MODS_COUNT] ; rcx = mods_count
+    mov     rsi, [rel g_mod_index]      ; rsi = current index (starts at base)
+    mov     rdx, rsi
+    add     rdx, rax                    ; rdx = end index (exclusive)
+    cmp     rdx, rcx
+    ja      .bad                        ; not enough modules after the model
+    mov     edi, [r12 + MBI_MODS_ADDR]  ; rdi = &mb_module_t[0] (zero-extended)
+    mov     r10, r14                    ; r10 = previous fragment end
+    inc     rsi                         ; i = base + 1
+.frag_lp:
+    cmp     rsi, rdx
+    jae     .ok
+    mov     rax, rsi
+    shl     rax, 4                      ; mb_module_t is 16 bytes
+    add     rax, rdi
+    mov     r8d, [rax + MB_MOD_START]   ; r8 = fragment start (zero-extended)
+    mov     r9d, [rax + MB_MOD_END]     ; r9 = fragment end
+    cmp     r9, r8
+    jbe     .bad                        ; empty fragment
+    cmp     r8, r10
+    jb      .bad                        ; overlaps / not ascending order
+    mov     rax, r9
+    sub     rax, r8
+    add     r15, rax                    ; total += fragment size
+    mov     r10, r9
+    mov     [rel g_frag_span_end], r9
+    inc     rsi
+    jmp     .frag_lp
+.ok:
+    xor     eax, eax
+    ret
+.bad:
+    mov     rax, 1
+    ret
+
+; ============================================================================
+; void assemble_fragments(void)
+;   In : r12 = Multiboot info ptr, r13 = fragment 0 base (= span base),
+;        [g_mod_index], [g_frag_count] (both already validated by
+;        resolve_fragments: ascending, non-overlapping, non-empty)
+;   Compacts the fragments in place: fragment i is moved down to
+;   span_base + (sum of sizes of fragments 0..i-1). Because every
+;   fragment starts at or after the end of the previous one, the
+;   destination cursor never passes the source of the fragment being
+;   moved and never reaches a fragment that has not been moved yet, so
+;   a plain forward copy is safe. After this call the model is one
+;   contiguous image at r13 with total size r15, and the tail of the
+;   span (the former inter-fragment gaps) is simply unused.
+;   Preserves r12, r13, r15.
+; ============================================================================
+assemble_fragments:
+    push    rbx
+    push    r14
+    mov     rbx, r13                    ; rbx = destination cursor
+    mov     r11d, [r12 + MBI_MODS_ADDR] ; r11 = &mb_module_t[0]
+    mov     r14, [rel g_mod_index]      ; r14 = current module index
+    mov     r10, r14
+    add     r10, [rel g_frag_count]     ; r10 = end index (exclusive)
+.frag_lp:
+    cmp     r14, r10
+    jae     .done
+    mov     rax, r14
+    shl     rax, 4
+    add     rax, r11
+    mov     esi, [rax + MB_MOD_START]   ; rsi = fragment start (zero-extended)
+    mov     r8d, [rax + MB_MOD_END]
+    sub     r8, rsi                     ; r8 = fragment length
+    cmp     rsi, rbx
+    je      .in_place                   ; already at its final position
+    mov     rdi, rbx                    ; rdi = destination
+    mov     rax, r8
+    shr     rax, 6                      ; rax = 64-byte block count
+    jz      .tail
+.blk:                                   ; dst < src here, forward AVX copy
+    vmovdqu ymm0, [rsi]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], ymm1
+    add     rsi, 64
+    add     rdi, 64
+    dec     rax
+    jnz     .blk
+.tail:
+    mov     rcx, r8
+    and     rcx, 63
+    rep     movsb                       ; leaves rdi = dst + length
+    mov     rbx, rdi
+    jmp     .next
+.in_place:
+    add     rbx, r8
+.next:
+    inc     r14
+    jmp     .frag_lp
+.done:
+    vzeroupper
+    pop     r14
+    pop     rbx
+    ret
+
+; ============================================================================
 ; Phase A: model / RAM fit check
 ;
 ; uint64 check_model_fits(void)
@@ -565,9 +731,12 @@ select_model_module:
 ; Two comparisons, either one vetoes the boot:
 ;   1. arena_est <= largest free RAM region (the mem_init heap): the
 ;      bump allocator serves the whole arena from that single region.
-;   2. model_size + arena_est <= total usable RAM (sum of Multiboot mmap
+;   2. model_span + arena_est <= total usable RAM (sum of Multiboot mmap
 ;      type-1 lengths, via g_total_ram_mb): the model sits zero-copy in
 ;      RAM next to the arena, so both must coexist in installed memory.
+;      model_span is the fragment span (== model size for frags=1); a
+;      fragmented model is compacted in place inside its span, so no
+;      extra assembled-copy term is needed.
 ;      (Kernel image, page tables and stacks also live in RAM; the
 ;      64 MiB margin above is what covers them in this approximation.)
 ; ============================================================================
@@ -672,10 +841,17 @@ check_model_fits:
     cmp     rcx, rax
     ja      .too_large_arena
 
-    ; Check 2: model + arena vs total usable RAM
+    ; Check 2: reserved model span + arena vs total usable RAM.
+    ; The span is the whole fragment range [g_frag_span_start,
+    ; g_frag_span_end) — for frags=1 it is exactly the module, i.e. the
+    ; model size r15, so this is the historic check. For frags>1 the
+    ; model is compacted in place inside the span (assemble_fragments),
+    ; so no second copy is charged here; the span (model bytes plus the
+    ; small inter-fragment gaps) is the model's true RAM footprint.
     mov     rax, [rel g_total_ram_mb]
     shl     rax, 20
-    mov     rdx, r15
+    mov     rdx, [rel g_frag_span_end]
+    sub     rdx, [rel g_frag_span_start]
     add     rdx, rcx
     cmp     rdx, rax
     ja      .too_large_total
@@ -1229,6 +1405,13 @@ print_boot_banner:
     call    write_cstr
     lea     rax, [rel g_ctx]
     mov     edi, 1
+    mov     rsi, [rax + CTX_N_LAYERS]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_ctx2]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
     mov     rsi, [rax + CTX_MAX_SEQ]
     call    write_u64
     mov     edi, 1
@@ -1326,11 +1509,15 @@ read_cpu_brand:
 ; ============================================================================
 ; Multiboot Kernel Cmdline Parser
 ; Supports:
-;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
+;   prompt="text with spaces" (or prompt='...' or prompt=singleword);
+;   a whole key=value token wrapped in one pair of quotes is also
+;   accepted, because GRUB's Multiboot loader re-quotes arguments
+;   containing spaces that way ("prompt=text with spaces")
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
 ;   print_tokens=0|1, temp=F, topp=F, seed=N
 ;   model=N (Phase A: 0-based Multiboot module index of the .asmbin model)
 ;   kv=int8|fp32 (Phase B2: KV cache precision, default fp32)
+;   frags=N (fragmented model: .asmbin split over N consecutive modules)
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1353,6 +1540,21 @@ parse_cmdline:
     jmp     .tok_lp
 
 .parse_key:
+    ; GRUB's Multiboot loader re-quotes any argument containing spaces,
+    ; so a cfg token prompt="two words" is delivered as the whole-token
+    ; quoted "prompt=two words". Accept one optional quote char around
+    ; the entire key=value token: remember it, skip it, and let the
+    ; value parser use it as the value terminator.
+    mov     byte [rel cmd_tok_quote], 0
+    mov     al, [rbx]
+    cmp     al, '"'
+    je      .tok_quote
+    cmp     al, "'"
+    jne     .key_begin
+.tok_quote:
+    mov     [rel cmd_tok_quote], al
+    inc     rbx
+.key_begin:
     ; Extract key up to '=' or whitespace or NUL
     lea     rdi, [rel cmd_key_buf]
     xor     ecx, ecx
@@ -1378,10 +1580,13 @@ parse_cmdline:
     mov     byte [rdi + rcx], 0
     inc     rbx                         ; skip '='
 
-    ; Extract value (supports "..." or '...' quoting, or unquoted word)
+    ; Extract value (supports "..." or '...' quoting, or unquoted word;
+    ; a whole-token quote from .parse_key acts as the value terminator)
     lea     r12, [rel cmd_val_buf]
     xor     ecx, ecx
-    mov     dl, 0                       ; quote char (0 = none)
+    mov     dl, [rel cmd_tok_quote]     ; quote char (0 = none)
+    test    dl, dl
+    jnz     .val_lp                     ; value runs to the token quote
     mov     al, [rbx]
     cmp     al, '"'
     je      .start_quote
@@ -1589,11 +1794,24 @@ parse_cmdline:
     lea     rsi, [rel key_kv]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_frags
     lea     rdi, [rel cmd_val_buf]
     lea     rsi, [rel val_int8]
     call    str_eq
     mov     [rel opt_kv8], eax          ; str_eq returns 1 iff value=="int8"
+    jmp     .tok_lp
+
+.chk_frags:
+    ; frags=N: the model .asmbin is split across N consecutive Multiboot
+    ; modules (the selected model module is fragment 0). Default 1.
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_frags]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_frags], rax
     jmp     .tok_lp
 
 .done:
@@ -1611,7 +1829,7 @@ d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
 
 ban_line:       db "==============================================================================", 10, 0
-ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3-0.6B in 100% Pure x86-64 Assembly", 10, 0
+ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3 in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
@@ -1621,11 +1839,12 @@ ban_ram:        db "  RAM   : ", 0
 ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
-ban_qwen:       db "Qwen3-0.6B ", 0
+ban_qwen:       db "Qwen3 ", 0
 ban_q8_str:     db "Q8_0 (", 0
 ban_q4_str:     db "Q4_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
-ban_mod_ctx:    db ", 28L, ctx=", 0
+ban_mod_ctx:    db ", ", 0
+ban_mod_ctx2:   db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
@@ -1681,6 +1900,7 @@ key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
 key_model:        db "model", 0
 key_kv:           db "kv", 0
+key_frags:        db "frags", 0
 val_int8:         db "int8", 0
 
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
@@ -1690,6 +1910,7 @@ msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 msg_err_model_idx: db "[FATAL] model=N module index out of range (check mods count)", 10, 0
+msg_err_frags:  db "[FATAL] frags=N: missing, empty or non-ascending fragment modules after the model module", 10, 0
 msg_err_large1: db "[FATAL] Model too large for installed RAM (need ~", 0
 msg_err_large2: db " MiB, have ", 0
 msg_err_large3: db " MiB) - pick a smaller model or add RAM", 10, 0
@@ -1704,6 +1925,10 @@ g_mod_end:        resq 1
 g_mod_size:       resq 1
 g_mod_index:      resq 1                ; Phase A: chosen module index
 opt_model:        resq 1                ; Phase A: cmdline model=N
+opt_frags:        resq 1                ; cmdline frags=N (default 1)
+g_frag_count:     resq 1                ; effective fragment count
+g_frag_span_start: resq 1               ; reserved span covering all fragments
+g_frag_span_end:  resq 1
 
 ; Phase A fit-check scratch + results
 fit_dim:          resq 1
@@ -1750,5 +1975,6 @@ g_cpu_brand:      resb 64
 g_cmdline_buf:    resb CMDLINE_BUF_SIZE
 opt_prompt_buf:   resb CMDLINE_BUF_SIZE
 cmd_key_buf:      resb 32
+cmd_tok_quote:    resb 1                ; whole-token quote char from GRUB (0 = none)
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE

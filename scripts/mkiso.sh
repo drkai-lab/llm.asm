@@ -6,6 +6,13 @@
 #   - Path A: BIOS + UEFI hybrid ISO via grub-mkrescue (when i386-pc exists)
 #   - Path B: Pure UEFI GRUB Multiboot 1 ISO (zero mtools / zero root) via
 #             grub-mkstandalone + pure-Python FAT16 EFI System Partition + xorriso
+#   - Fragmented models: with FRAGMENTS=N (env, N >= 2) the .asmbin is
+#     split into N consecutive GRUB modules (model-frag-00.asmbin, ...)
+#     and "frags=N" is appended to the kernel cmdline (unless already
+#     present). Needed for models past ~2 GiB, which GRUB cannot load
+#     as a single module. The split is deterministic: fragment i covers
+#     bytes [i*CHUNK, min((i+1)*CHUNK, size)) with
+#     CHUNK = ceil(size / FRAGMENTS).
 # ============================================================================
 set -euo pipefail
 
@@ -13,6 +20,7 @@ KERNEL_ELF="${1:?usage: mkiso.sh <asm-llm-os.elf> <model.asmbin> <out.iso> [cmdl
 MODEL_BIN="${2:?missing model.asmbin}"
 OUT_ISO="${3:?missing output .iso path}"
 CMDLINE="${4:-}"
+FRAGMENTS="${FRAGMENTS:-1}"
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
     echo "error: kernel not found: $KERNEL_ELF" >&2
@@ -33,26 +41,85 @@ ISO_ROOT="$WORK_DIR/iso"
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/asm-llm-os.elf"
 
+# --- Stage a fragmented model (FRAGMENTS >= 2) -----------------------------
+# Split into $WORK_DIR/frags/model-frag-NN.asmbin; the fragment module
+# lines are emitted into grub.cfg in numeric order and the kernel
+# reassembles them at boot (cmdline frags=N, appended here if absent).
+FRAG_NAMES=()
+FRAG_DIR="$WORK_DIR/frags"
+if [[ "$FRAGMENTS" =~ ^[0-9]+$ ]] && (( FRAGMENTS > 1 )); then
+    MODEL_SIZE="$(stat -c %s "$MODEL_BIN")"
+    CHUNK=$(( (MODEL_SIZE + FRAGMENTS - 1) / FRAGMENTS ))
+    mkdir -p "$FRAG_DIR"
+    split -b "$CHUNK" -d -a 2 "$MODEL_BIN" "$FRAG_DIR/part-"
+    for f in "$FRAG_DIR"/part-*; do
+        name="model-frag-${f##*part-}.asmbin"
+        mv "$f" "$FRAG_DIR/$name"
+        FRAG_NAMES+=("$name")
+    done
+    if (( ${#FRAG_NAMES[@]} != FRAGMENTS )); then
+        echo "error: split produced ${#FRAG_NAMES[@]} fragments, expected $FRAGMENTS" >&2
+        exit 1
+    fi
+    if [[ "$CMDLINE" != *"frags="* ]]; then
+        CMDLINE="${CMDLINE:+$CMDLINE }frags=${FRAGMENTS}"
+    fi
+    echo "[mkiso] Model split into ${FRAGMENTS} fragments of <= ${CHUNK} bytes (cmdline now: ${CMDLINE})"
+fi
+
 # Note: quote cmdline carefully for GRUB2 multiboot command
-cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
+{
+    cat <<EOF
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial
 terminal_output console serial
 set timeout=0
 set default=0
 
-menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3-0.6B in Pure x86-64 Assembly)" {
+menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3 in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
-    module /boot/model.asmbin
+EOF
+    if (( ${#FRAG_NAMES[@]} > 0 )); then
+        for n in "${FRAG_NAMES[@]}"; do
+            echo "    module /boot/$n"
+        done
+    else
+        echo "    module /boot/model.asmbin"
+    fi
+    cat <<'EOF'
     boot
 }
 EOF
+} > "$ISO_ROOT/boot/grub/grub.cfg"
+
+# Stage the model file(s) into the ISO tree (real copy for Path A,
+# symlink for Path B; xorriso is invoked with -follow-links there).
+stage_model() {
+    local mode="$1" src name
+    if (( ${#FRAG_NAMES[@]} > 0 )); then
+        for name in "${FRAG_NAMES[@]}"; do
+            src="$FRAG_DIR/$name"
+            if [[ "$mode" == copy ]]; then
+                cp --reflink=auto "$src" "$ISO_ROOT/boot/$name" 2>/dev/null \
+                    || cp "$src" "$ISO_ROOT/boot/$name"
+            else
+                ln -s "$(realpath "$src")" "$ISO_ROOT/boot/$name"
+            fi
+        done
+    else
+        if [[ "$mode" == copy ]]; then
+            cp --reflink=auto "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin" 2>/dev/null \
+                || cp "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin"
+        else
+            ln -s "$(realpath "$MODEL_BIN")" "$ISO_ROOT/boot/model.asmbin"
+        fi
+    fi
+}
 
 # Path A: BIOS+UEFI hybrid ISO via grub-mkrescue
 if [[ -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; then
     echo "[mkiso] Building BIOS+UEFI hybrid ISO via grub-mkrescue..."
-    cp --reflink=auto "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin" 2>/dev/null \
-        || cp "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin"
+    stage_model copy
     grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
     ls -lh "$OUT_ISO"
     exit 0
@@ -60,7 +127,7 @@ fi
 
 # Path B: UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso (zero mtools/root)
 echo "[mkiso] Building UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso..."
-ln -s "$(realpath "$MODEL_BIN")" "$ISO_ROOT/boot/model.asmbin"
+stage_model link
 mkdir -p "$WORK_DIR/efi_tree/EFI/BOOT"
 
 cat > "$WORK_DIR/embed.cfg" <<'EOF'
