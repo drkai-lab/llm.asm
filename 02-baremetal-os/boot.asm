@@ -42,9 +42,30 @@ global g_has_avx2_fma
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
 ; ============================================================================
 section .multiboot align=4
+%ifdef FB_CONSOLE
+    ; X395 build (kai/x395): also request a linear graphics mode
+    ; (Multiboot 1 flags bit 2 = VIDEO_MODE). GRUB sets the mode via VBE
+    ; (BIOS) or GOP (UEFI) and reports the real framebuffer geometry in
+    ; the Multiboot Info struct; drivers.asm fbcon_init consumes it and
+    ; falls back to VGA text when no framebuffer info is present.
+    dd MB_HEADER_MAGIC
+    dd 0x00000007                       ; PAGE_ALIGN | MEMORY_INFO | VIDEO_MODE
+    dd (-(MB_HEADER_MAGIC + 0x00000007))
+    dd 0, 0, 0, 0, 0                    ; a.out kludge fields @12..31 (unused;
+                                        ; bit 16 clear) — the video fields
+                                        ; have a FIXED offset (32) in the
+                                        ; Multiboot header layout
+    dd 0                                ; mode_type @32 = 0 (linear graphics)
+    dd 0                                ; width  @36 = 0: no preference —
+    dd 0                                ; height @40  GRUB/GOP picks an
+    dd 0                                ; depth  @44  available mode (a fixed
+                                        ; 1024x768x32 request FAILED on OVMF:
+                                        ; "no suitable video mode found")
+%else
     dd MB_HEADER_MAGIC
     dd MB_HEADER_FLAGS
     dd MB_HEADER_CHECKSUM
+%endif
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap

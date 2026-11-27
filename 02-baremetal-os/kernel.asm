@@ -30,6 +30,13 @@ extern g_smp_online_cpus
 
 extern serial_init
 extern serial_putc
+extern fbcon_init
+extern g_fb_active
+extern fb_draw_saturn
+extern fb_hline
+extern fb_set_cursor
+extern fb_write_right
+extern fb_get_cols
 extern vga_clear
 extern vga_set_color
 extern console_write
@@ -76,6 +83,12 @@ kernel_main:
 
     ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
     call    serial_init
+    ; X395 (kai/x395): if the bootloader set a linear graphics mode
+    ; (UEFI GOP / VBE) and reported it in the Multiboot Info, route the
+    ; console to the framebuffer. No-op when no framebuffer info is
+    ; present, so BIOS / VGA-text boots are unchanged.
+    mov     edi, [rel g_mb_info]
+    call    fbcon_init
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
 
@@ -237,6 +250,9 @@ kernel_main:
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
     mov     edi, 1
+    lea     rsi, [rel msg_marker]
+    call    write_cstr
+    mov     edi, 1
     lea     rsi, [rel msg_prompt_lbl]
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
@@ -267,7 +283,7 @@ kernel_main:
     call    write_cstr
 
 .repl_loop:
-    mov     dil, VGA_ATTR_GREEN
+    mov     dil, VGA_ATTR_YELLOW        ; Saturn amber user-turn marker
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_prompt]
@@ -1175,7 +1191,7 @@ run_inference:
 
     ; Optional boot-to-first-token line (batch mode)
     cmp     dword [rel cur_show_ttft], 0
-    je      .done
+    je      .receipt
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -1197,6 +1213,48 @@ run_inference:
     mov     edi, 1
     lea     rsi, [rel msg_ms_nl]
     call    write_cstr
+
+    ; Saturn-style completion receipt: green check + one muted line
+    ; "N tokens · X tok/s · T s" (the [asm-llm-os] stat lines above stay
+    ; byte-identical for automated verification).
+.receipt:
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_done]
+    call    write_cstr
+    mov     dil, VGA_ATTR_DARK
+    call    vga_set_color
+    mov     edi, 1
+    mov     rsi, r15
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_rcpt_tokens]
+    call    write_cstr
+    mov     rax, r15
+    cmp     rax, 1
+    jbe     .rcpt_cnt_ok
+    dec     rax                         ; decode forward passes (as stats)
+.rcpt_cnt_ok:
+    vcvtsi2sd xmm0, xmm0, rax
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vdivsd  xmm0, xmm0, [rel tm_tmp]    ; tm_tmp = decode ns (from stats)
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_rcpt_tps]
+    call    write_cstr
+    mov     rax, [rel tm_decode_end]
+    sub     rax, [rel tm_prefill_start] ; total prefill+decode ns
+    vcvtsi2sd xmm0, xmm0, rax
+    vdivsd  xmm0, xmm0, [rel d_1e9]
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_rcpt_end]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREY
+    call    vga_set_color
 
 .done:
     add     rsp, 8
@@ -1272,7 +1330,14 @@ print_boot_banner:
     mov     al, 10
     call    serial_putc
 
-    mov     dil, VGA_ATTR_CYAN
+    ; Saturn-style header (kai/x395): on the framebuffer console, an
+    ; amber Saturn glyph + title + muted model line + right-side state
+    ; over a thin Line rule. On VGA text, the classic ruled banner with
+    ; Saturn-approximated colors (dim rule, muted labels).
+    cmp     dword [rel g_fb_active], 0
+    jne     .fb_header
+
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_line]
@@ -1284,14 +1349,85 @@ print_boot_banner:
     lea     rsi, [rel ban_title]
     call    write_cstr
 
-    mov     dil, VGA_ATTR_CYAN
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_line]
     call    write_cstr
+    jmp     .lines
 
-    ; CPU line
-    mov     dil, VGA_ATTR_YELLOW
+.fb_header:
+    mov     edi, 30                     ; Saturn glyph center (px)
+    mov     esi, 26
+    call    fb_draw_saturn
+    mov     edi, 0                      ; title at row 0, col 8
+    mov     esi, 8
+    call    fb_set_cursor
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_title_fb]
+    call    write_cstr
+    ; Right-side state, row 0: "ctx=<opt_ctx_len>" (muted)
+    call    fb_get_cols
+    sub     eax, 12
+    mov     esi, eax
+    xor     edi, edi
+    call    fb_set_cursor
+    mov     dil, VGA_ATTR_DARK
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel hdr_ctx_lbl]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_ctx_len]
+    call    write_u64
+    ; Model sub-line, row 1 col 8 (muted): "Qwen3 Q4_0 · <size> MiB"
+    mov     edi, 1
+    mov     esi, 8
+    call    fb_set_cursor
+    mov     dil, VGA_ATTR_DARK
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_qwen]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    cmp     dword [rax + CTX_QUANT], QUANT_Q4_0
+    lea     rsi, [rel hdr_q8_str]
+    lea     rcx, [rel hdr_q4_str]
+    cmove   rsi, rcx
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel hdr_dot]
+    call    write_cstr
+    mov     rax, [rel g_mod_size]
+    add     rax, 524288
+    shr     rax, 20
+    mov     edi, 1
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel hdr_mib]
+    call    write_cstr
+    ; Right-side state, row 1: KV mode (muted, exact right alignment)
+    mov     edi, 1
+    lea     rsi, [rel hdr_kv_fp32]
+    cmp     dword [rel opt_kv8], 0
+    je      .kv_ok
+    lea     rsi, [rel hdr_kv_int8]
+.kv_ok:
+    call    fb_write_right
+    ; Thin Line rule; main banner text starts at row 4
+    mov     edi, 54
+    call    fb_hline
+    mov     edi, 4
+    xor     esi, esi
+    call    fb_set_cursor
+
+.lines:
+    ; CPU line (labels muted per Saturn; values in Text white)
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_cpu]
@@ -1314,7 +1450,7 @@ print_boot_banner:
     call    write_cstr
 
     ; SMP line
-    mov     dil, VGA_ATTR_YELLOW
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_smp]
@@ -1336,13 +1472,13 @@ print_boot_banner:
     lea     rsi, [rel ban_smp_tail]
     call    write_cstr
 
-    ; RAM + Boot line
-    mov     dil, VGA_ATTR_YELLOW
+    ; RAM + Boot line (RAM figure highlighted Cyan per Saturn)
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_ram]
     call    write_cstr
-    mov     dil, VGA_ATTR_WHITE
+    mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
     mov     rsi, [rel g_total_ram_mb]
@@ -1358,6 +1494,8 @@ print_boot_banner:
     mov     edi, 1
     lea     rsi, [rel ban_boot_lbl]
     call    write_cstr
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
     mov     rax, [rel tm_boot_ready]
     vcvtsi2sd xmm0, xmm0, rax
     vdivsd  xmm0, xmm0, [rel d_1e6]
@@ -1368,7 +1506,7 @@ print_boot_banner:
     call    write_cstr
 
     ; Model line
-    mov     dil, VGA_ATTR_YELLOW
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_model]
@@ -1418,7 +1556,7 @@ print_boot_banner:
     lea     rsi, [rel msg_close_nl]
     call    write_cstr
 
-    mov     dil, VGA_ATTR_CYAN
+    mov     dil, VGA_ATTR_DARK
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel ban_line]
@@ -1830,6 +1968,14 @@ d_1e9:          dq 1000000000.0
 
 ban_line:       db "==============================================================================", 10, 0
 ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3 in 100% Pure x86-64 Assembly", 10, 0
+ban_title_fb:   db "asm-llm OS", 0
+hdr_ctx_lbl:    db "ctx=", 0
+hdr_q8_str:     db "Q8_0", 0
+hdr_q4_str:     db "Q4_0", 0
+hdr_dot:        db " ", 0xC2, 0xB7, " ", 0
+hdr_mib:        db " MiB", 0
+hdr_kv_int8:    db "KV ", 0xC2, 0xB7, " INT8", 0
+hdr_kv_fp32:    db "KV ", 0xC2, 0xB7, " FP32", 0
 ban_cpu:        db "  CPU   : ", 0
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
@@ -1846,9 +1992,14 @@ ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_ctx:    db ", ", 0
 ban_mod_ctx2:   db "L, ctx=", 0
 
+msg_marker:     db 0xE2, 0x80, 0xBA, " ", 0   ; Saturn amber turn marker (U+203A)
+msg_done:       db 0xE2, 0x9C, 0x93, " done", 10, 0  ; U+2713 check + " done"
+msg_rcpt_tokens: db " tokens ", 0xC2, 0xB7, " ", 0   ; " tokens · "
+msg_rcpt_tps:   db " tok/s ", 0xC2, 0xB7, " ", 0     ; " tok/s · "
+msg_rcpt_end:   db " s", 10, 0
 msg_prompt_lbl: db "Prompt: ", 0
 msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
-msg_repl_prompt: db 10, "asm-llm> ", 0
+msg_repl_prompt: db 10, "› ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0

@@ -48,6 +48,13 @@ OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+# X395 build (kai/x395): FBCONSOLE=1 makes the Multiboot header request a
+# linear graphics mode so the console can run on a UEFI GOP framebuffer.
+# Use a separate OS_BUILD dir with it (objects don't track flag changes):
+#   make os FBCONSOLE=1 OS_BUILD=build/os-x395
+ifeq ($(FBCONSOLE),1)
+OS_AFLAGS  += -DFB_CONSOLE
+endif
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \

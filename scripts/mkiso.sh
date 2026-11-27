@@ -68,11 +68,27 @@ if [[ "$FRAGMENTS" =~ ^[0-9]+$ ]] && (( FRAGMENTS > 1 )); then
 fi
 
 # Note: quote cmdline carefully for GRUB2 multiboot command
+# Env knobs (kai/x395):
+#   GRUB_NOSERIAL=1  omit the serial console lines from grub.cfg (for
+#                    machines with no serial port, e.g. ThinkPad X395)
+#   GRUB_GFXMODE=WxHxD  with GRUB_NOSERIAL, emit gfxmode/gfxpayload
+#                    lines so GRUB enters a linear graphics mode that
+#                    the Multiboot video request can inherit
+#   FORCE_PATH_B=1   skip Path A even when i386-pc GRUB exists
 {
-    cat <<EOF
+    if [[ -n "${GRUB_NOSERIAL:-}" ]]; then
+        if [[ -n "${GRUB_GFXMODE:-}" ]]; then
+            echo "set gfxmode=${GRUB_GFXMODE}"
+            echo "set gfxpayload=keep"
+        fi
+    else
+        cat <<'EOF'
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial
 terminal_output console serial
+EOF
+    fi
+    cat <<EOF
 set timeout=0
 set default=0
 
@@ -117,7 +133,7 @@ stage_model() {
 }
 
 # Path A: BIOS+UEFI hybrid ISO via grub-mkrescue
-if [[ -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; then
+if [[ -z "${FORCE_PATH_B:-}" && -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; then
     echo "[mkiso] Building BIOS+UEFI hybrid ISO via grub-mkrescue..."
     stage_model copy
     grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
@@ -139,7 +155,7 @@ EOF
 grub-mkstandalone \
     -O x86_64-efi \
     -o "$WORK_DIR/efi_tree/EFI/BOOT/BOOTX64.EFI" \
-    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile" \
+    --modules="part_gpt part_msdos iso9660 fat multiboot normal serial terminal search search_fs_file configfile video efi_gop" \
     "boot/grub/grub.cfg=$WORK_DIR/embed.cfg"
 
 # Create minimal FAT16 EFI System Partition image (zero root, zero mtools needed)

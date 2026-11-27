@@ -24,6 +24,16 @@
 %define MB_MOD_END          4
 %define MB_MOD_STRING       8
 
+; Multiboot 1 framebuffer info (valid when MBI flags bit 12 = 0x1000 is set;
+; filled by GRUB when the kernel header requests a video mode, flags bit 2)
+%define MBI_FRAMEBUFFER_ADDR   88     ; uint64 physical address of framebuffer
+%define MBI_FRAMEBUFFER_PITCH  96     ; uint32 bytes per scanline
+%define MBI_FRAMEBUFFER_WIDTH  100    ; uint32 pixels
+%define MBI_FRAMEBUFFER_HEIGHT 104    ; uint32 pixels
+%define MBI_FRAMEBUFFER_BPP    108    ; uint8 bits per pixel
+%define MBI_FRAMEBUFFER_TYPE   109    ; uint8: 0=indexed, 1=RGB direct, 2=EGA text
+; For type 1 (RGB): uint8 pos/size pairs at 110..115 (red, green, blue)
+
 ; --- Serial COM1 (0x3F8, 115200 8N1) ---
 %define COM1_PORT           0x3F8
 %define COM1_IER            0x3F9
