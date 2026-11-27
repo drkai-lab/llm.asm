@@ -7,6 +7,7 @@ BUILD   := build
 
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
+SSE_ONLY ?= 0
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
@@ -76,12 +77,53 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+# --- SSE-only build (T100 T1: CPUs without AVX, e.g. Atom Z3735D) ---
+# Same symbols, legacy SSE encoding: shared/math_sse.asm + matmul_sse.asm
+# replace the AVX2/FMA/F16C kernels; FAST_Q8 is forced to 0 (Q8_0 x FP32
+# activations) and objects live in build/sse/ so AVX objects never mix.
+#   make inference-sse            -> build/asm-llm-sse
+#   make inference SSE_ONLY=1     -> also builds build/asm-llm-sse
+SSE_DIR    := $(BUILD)/sse
+SSE_TARGET := $(BUILD)/asm-llm-sse
+SSE_AFLAGS := -f elf64 -DFAST_Q8=0 -DSSE_ONLY=1 -I$(SHARED_DIR)/
+SSE_OBJS   := \
+	$(SSE_DIR)/syscalls.o \
+	$(SSE_DIR)/math.o \
+	$(SSE_DIR)/matmul.o \
+	$(SSE_DIR)/threads.o \
+	$(SSE_DIR)/tokenizer.o \
+	$(SSE_DIR)/transformer.o \
+	$(SSE_DIR)/main.o
+
+.PHONY: all inference inference-sse test-math check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
 # --- Phase 1 Targets ---
 inference: $(TARGET)
+ifeq ($(SSE_ONLY),1)
+inference: $(SSE_TARGET)
+endif
+
+inference-sse: $(SSE_TARGET)
+
+$(SSE_DIR):
+	mkdir -p $(SSE_DIR)
+
+$(SSE_DIR)/math.o: $(SHARED_DIR)/math_sse.asm $(SHARED_DIR)/constants.inc | $(SSE_DIR)
+	$(NASM) $(SSE_AFLAGS) $< -o $@
+
+$(SSE_DIR)/matmul.o: $(SHARED_DIR)/matmul_sse.asm $(SHARED_DIR)/constants.inc | $(SSE_DIR)
+	$(NASM) $(SSE_AFLAGS) $< -o $@
+
+$(SSE_DIR)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc | $(SSE_DIR)
+	$(NASM) $(SSE_AFLAGS) $< -o $@
+
+$(SSE_DIR)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(SSE_DIR)
+	$(NASM) $(SSE_AFLAGS) $< -o $@
+
+$(SSE_TARGET): $(SSE_OBJS)
+	$(LD) $(LDFLAGS) $(SSE_OBJS) -o $@
 
 test-math: $(TEST)
 

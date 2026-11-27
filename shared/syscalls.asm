@@ -227,8 +227,13 @@ parse_u64:
 ; Parses simple decimal float like "0.0", "0.6", "0.95", "1.25".
 ; ----------------------------------------------------------------------------
 parse_f32:
+%ifdef SSE_ONLY
+    xorps   xmm0, xmm0          ; integer + frac accumulator (in double)
+    movsd   xmm1, [rel d_ten]
+%else
     vxorps  xmm0, xmm0, xmm0    ; integer + frac accumulator (in double)
     vmovsd  xmm1, [rel d_ten]
+%endif
     xor     ecx, ecx            ; sign flag
     cmp     byte [rdi], '-'
     jne     .int_lp
@@ -239,33 +244,58 @@ parse_f32:
     sub     eax, '0'
     cmp     eax, 9
     ja      .check_dot
+%ifdef SSE_ONLY
+    mulsd   xmm0, xmm1
+    cvtsi2sd xmm2, eax
+    addsd   xmm0, xmm2
+%else
     vmulsd  xmm0, xmm0, xmm1
     vcvtsi2sd xmm2, xmm2, eax
     vaddsd  xmm0, xmm0, xmm2
+%endif
     inc     rdi
     jmp     .int_lp
 .check_dot:
     cmp     byte [rdi], '.'
     jne     .finish
     inc     rdi
+%ifdef SSE_ONLY
+    movsd   xmm3, [rel d_tenth] ; weight = 0.1
+%else
     vmovsd  xmm3, [rel d_tenth] ; weight = 0.1
+%endif
 .frac_lp:
     movzx   eax, byte [rdi]
     sub     eax, '0'
     cmp     eax, 9
     ja      .finish
+%ifdef SSE_ONLY
+    cvtsi2sd xmm2, eax
+    mulsd   xmm2, xmm3
+    addsd   xmm0, xmm2
+    mulsd   xmm3, [rel d_tenth]
+%else
     vcvtsi2sd xmm2, xmm2, eax
     vmulsd  xmm2, xmm2, xmm3
     vaddsd  xmm0, xmm0, xmm2
     vmulsd  xmm3, xmm3, [rel d_tenth]
+%endif
     inc     rdi
     jmp     .frac_lp
 .finish:
     test    ecx, ecx
     jz      .to_f32
+%ifdef SSE_ONLY
+    xorpd   xmm0, [rel d_signbit]
+%else
     vxorpd  xmm0, xmm0, [rel d_signbit]
+%endif
 .to_f32:
+%ifdef SSE_ONLY
+    cvtsd2ss xmm0, xmm0
+%else
     vcvtsd2ss xmm0, xmm0, xmm0
+%endif
     ret
 
 ; ----------------------------------------------------------------------------
@@ -329,9 +359,15 @@ write_f64_2dp:
     push    r12
     sub     rsp, 24
     mov     ebx, edi
+%ifdef SSE_ONLY
+    mulsd   xmm0, [rel d_100]
+    addsd   xmm0, [rel d_half]
+    cvttsd2si rax, xmm0         ; scaled integer (val * 100)
+%else
     vmulsd  xmm0, xmm0, [rel d_100]
     vaddsd  xmm0, xmm0, [rel d_half]
     vcvttsd2si rax, xmm0        ; scaled integer (val * 100)
+%endif
     test    rax, rax
     jns     .pos
     xor     eax, eax

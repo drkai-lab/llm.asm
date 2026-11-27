@@ -329,7 +329,11 @@ model_init:
     ; Precompute exact FP64 RoPE inverse frequencies
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
     mov     rsi, [rbx + CTX_HEAD_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_ROPE_THETA]
+%else
     vmovss  xmm0, [rbx + CTX_ROPE_THETA]
+%endif
     call    init_rope_freqs
 
     xor     eax, eax                    ; success!
@@ -427,11 +431,19 @@ transformer_forward:
 
     ; Precompute att_scale = 1.0f / sqrt(head_dim) and gqa_ratio = n_heads / n_kv_heads
     mov     rax, [rbx + CTX_HEAD_DIM]
+%ifdef SSE_ONLY
+    cvtsi2ss xmm0, rax
+    sqrtss  xmm0, xmm0
+    movss   xmm1, [rel t_one]
+    divss   xmm1, xmm0
+    movss   [rsp + 112], xmm1
+%else
     vcvtsi2ss xmm0, xmm0, rax
     vsqrtss xmm0, xmm0, xmm0
     vmovss  xmm1, [rel t_one]
     vdivss  xmm1, xmm1, xmm0
     vmovss  [rsp + 112], xmm1
+%endif
 
     mov     rax, [rbx + CTX_N_HEADS]
     xor     edx, edx
@@ -563,7 +575,11 @@ transformer_forward:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rsp + 24]
     mov     rcx, [rbx + CTX_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_RMS_EPS]
+%else
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+%endif
     call    rmsnorm_avx2
 
     ; --- 3b. Fused Q + K + V projection in ONE parallel matmul (zero padding between q/k/v!) ---
@@ -586,7 +602,11 @@ transformer_forward:
     mov     rsi, r12
     mov     rdx, [rsp + 32]             ; q_norm
     mov     rcx, [rbx + CTX_HEAD_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_RMS_EPS]
+%else
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+%endif
     call    rmsnorm_avx2
     add     r12, r14
     dec     r13
@@ -599,7 +619,11 @@ transformer_forward:
     mov     rsi, r12
     mov     rdx, [rsp + 40]             ; k_norm
     mov     rcx, [rbx + CTX_HEAD_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_RMS_EPS]
+%else
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+%endif
     call    rmsnorm_avx2
     add     r12, r14
     dec     r13
@@ -651,11 +675,23 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, r14
     jae     .kv_head_next
+%ifdef SSE_ONLY
+    movups  xmm0, [rsi + r9]
+    movups  xmm1, [r8 + r9]
+    movups  [rdi + r9], xmm0
+    movups  [rdx + r9], xmm1
+    movups  xmm0, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9 + 16]
+    movups  [rdi + r9 + 16], xmm0
+    movups  [rdx + r9 + 16], xmm1
+    add     r9, 32
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
     add     r9, 32
+%endif
     jmp     .kv_copy_lp
 .kv_head_next:
     add     rsi, r14
@@ -693,11 +729,23 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, rcx
     jae     .kv_copy_done
+%ifdef SSE_ONLY
+    movups  xmm0, [rsi + r9]
+    movups  xmm1, [r8 + r9]
+    movups  [rdi + r9], xmm0
+    movups  [rdx + r9], xmm1
+    movups  xmm0, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9 + 16]
+    movups  [rdi + r9 + 16], xmm0
+    movups  [rdx + r9 + 16], xmm1
+    add     r9, 32
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
     add     r9, 32
+%endif
     jmp     .kv_copy_lp
 .kv_copy_done:
 
@@ -742,8 +790,13 @@ transformer_forward:
     call    dot_f32_avx2                ; xmm0 = dot
     pop     r11
     pop     rcx
+%ifdef SSE_ONLY
+    mulss   xmm0, [rsp + 112]           ; * att_scale
+    movss   [r11 + rcx*4], xmm0
+%else
     vmulss  xmm0, xmm0, [rsp + 112]     ; * att_scale
     vmovss  [r11 + rcx*4], xmm0
+%endif
     add     r15, rbp
     inc     rcx
     jmp     .score_lp
@@ -764,6 +817,15 @@ transformer_forward:
 
     mov     rcx, [rbx + CTX_HEAD_DIM]
     shl     rcx, 2
+%ifdef SSE_ONLY
+    xorps   xmm0, xmm0
+    xor     eax, eax
+.zero_att:
+    cmp     rax, rcx
+    jae     .val_accum
+    movups  [r14 + rax], xmm0
+    add     rax, 16
+%else
     vxorps  ymm0, ymm0, ymm0
     xor     eax, eax
 .zero_att:
@@ -771,6 +833,7 @@ transformer_forward:
     jae     .val_accum
     vmovups [r14 + rax], ymm0
     add     rax, 32
+%endif
     jmp     .zero_att
 
 .val_accum:
@@ -783,7 +846,11 @@ transformer_forward:
 .val_lp:
     cmp     rcx, [rsp + 0]
     ja      .head_next
+%ifdef SSE_ONLY
+    movss   xmm0, [r11 + rcx*4]         ; prob[t]
+%else
     vmovss  xmm0, [r11 + rcx*4]         ; prob[t]
+%endif
     push    rcx
     push    r11
     mov     rdi, r14                    ; att_head
@@ -820,7 +887,11 @@ transformer_forward:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rsp + 48]             ; post_norm
     mov     rcx, [rbx + CTX_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_RMS_EPS]
+%else
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+%endif
     call    rmsnorm_avx2
 
     ; Fused gate_proj + up_proj in ONE parallel matmul (contiguous in weights & arena!)
@@ -863,7 +934,11 @@ transformer_forward:
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
     mov     rcx, [rbx + CTX_DIM]
+%ifdef SSE_ONLY
+    movss   xmm0, [rbx + CTX_RMS_EPS]
+%else
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+%endif
     call    rmsnorm_avx2
 
     mov     rdi, [rbx + CTX_LM_HEAD_PTR]
@@ -964,8 +1039,13 @@ gqa_attn_range:
     call    dot_f32_avx2
     pop     r11
     pop     rcx
+%ifdef SSE_ONLY
+    mulss   xmm0, [rsp + 16]
+    movss   [r11 + rcx*4], xmm0
+%else
     vmulss  xmm0, xmm0, [rsp + 16]
     vmovss  [r11 + rcx*4], xmm0
+%endif
     add     r15, rbp                    ; contiguous +512B!
     inc     rcx
     jmp     .sc_lp
@@ -985,6 +1065,15 @@ gqa_attn_range:
     imul    rax, rbp
     mov     r14, [rbx + CTX_BUF_ATT_OUT]
     add     r14, rax
+%ifdef SSE_ONLY
+    xorps   xmm0, xmm0
+    xor     eax, eax
+.z_lp:
+    cmp     rax, rbp
+    jae     .v_acc
+    movups  [r14 + rax], xmm0
+    add     rax, 16
+%else
     vxorps  ymm0, ymm0, ymm0
     xor     eax, eax
 .z_lp:
@@ -992,6 +1081,7 @@ gqa_attn_range:
     jae     .v_acc
     vmovups [r14 + rax], ymm0
     add     rax, 32
+%endif
     jmp     .z_lp
 
 .v_acc:
@@ -1001,7 +1091,11 @@ gqa_attn_range:
 .v_lp:
     cmp     rcx, [rsp + 8]
     ja      .h_next
+%ifdef SSE_ONLY
+    movss   xmm0, [r11 + rcx*4]
+%else
     vmovss  xmm0, [r11 + rcx*4]
+%endif
     push    rcx
     push    r11
     mov     rdi, r14

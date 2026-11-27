@@ -39,6 +39,23 @@ section .text
 global _start
 
 _start:
+%ifdef SSE_ONLY
+    ; CPUID guard (SSE build): require SSSE3 (leaf1 ECX.9) + SSE4.1 (ECX.19)
+    ; + SSE4.2 (ECX.20). Fail with a clear message instead of SIGILL on
+    ; CPUs older than the target (Atom Z3735D has all three).
+    mov     eax, 1
+    cpuid
+    mov     eax, ecx
+    and     eax, (1 << 9) | (1 << 19) | (1 << 20)
+    cmp     eax, (1 << 9) | (1 << 19) | (1 << 20)
+    je      .cpu_ok
+    mov     edi, 2
+    lea     rsi, [rel msg_err_sse]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.cpu_ok:
+%endif
     ; Linux x86-64 initial stack: [rsp] = argc, [rsp+8] = argv[0], ...
     mov     r12, [rsp]                  ; argc
     lea     r13, [rsp + 8]              ; argv
@@ -183,7 +200,11 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_f32
+%ifdef SSE_ONLY
+    movss   [rel opt_temp], xmm0
+%else
     vmovss  [rel opt_temp], xmm0
+%endif
     jmp     .arg_next
 
 .chk_topp:
@@ -197,7 +218,11 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_f32
+%ifdef SSE_ONLY
+    movss   [rel opt_topp], xmm0
+%else
     vmovss  [rel opt_topp], xmm0
+%endif
     jmp     .arg_next
 
 .chk_seed:
@@ -734,18 +759,35 @@ run_tokens:
     jnz     .pf_nz
     mov     rax, 1
 .pf_nz:
+%ifdef SSE_ONLY
+    cvtsi2sd xmm0, rax                  ; dt_ns
+    movapd  xmm1, xmm0
+    divsd   xmm1, [rel d_1e6]           ; ms
+    movsd   [rel tm_tmp], xmm0
+%else
     vcvtsi2sd xmm0, xmm0, rax           ; dt_ns
     vdivsd  xmm1, xmm0, [rel d_1e6]     ; ms
     vmovsd  [rel tm_tmp], xmm0
+%endif
     mov     edi, 2
+%ifdef SSE_ONLY
+    movapd  xmm0, xmm1
+%else
     vmovapd xmm0, xmm1
+%endif
     call    write_f64_2dp
     mov     edi, 2
     lea     rsi, [rel msg_ms_open]
     call    write_cstr
+%ifdef SSE_ONLY
+    cvtsi2sd xmm0, r12
+    mulsd   xmm0, [rel d_1e9]
+    divsd   xmm0, [rel tm_tmp]          ; tok/s
+%else
     vcvtsi2sd xmm0, xmm0, r12
     vmulsd  xmm0, xmm0, [rel d_1e9]
     vdivsd  xmm0, xmm0, [rel tm_tmp]    ; tok/s
+%endif
     mov     edi, 2
     call    write_f64_2dp
     mov     edi, 2
@@ -769,9 +811,15 @@ run_tokens:
     jnz     .dec_nz
     mov     rax, 1
 .dec_nz:
+%ifdef SSE_ONLY
+    cvtsi2sd xmm0, rax                  ; dt_ns
+    movsd   [rel tm_tmp], xmm0
+    divsd   xmm0, [rel d_1e6]           ; ms
+%else
     vcvtsi2sd xmm0, xmm0, rax           ; dt_ns
     vmovsd  [rel tm_tmp], xmm0
     vdivsd  xmm0, xmm0, [rel d_1e6]     ; ms
+%endif
     mov     edi, 2
     call    write_f64_2dp
     mov     edi, 2
@@ -782,9 +830,15 @@ run_tokens:
     jbe     .dec_cnt_ok
     dec     rax                         ; exact number of decode forward passes
 .dec_cnt_ok:
+%ifdef SSE_ONLY
+    cvtsi2sd xmm0, rax
+    mulsd   xmm0, [rel d_1e9]
+    divsd   xmm0, [rel tm_tmp]
+%else
     vcvtsi2sd xmm0, xmm0, rax
     vmulsd  xmm0, xmm0, [rel d_1e9]
     vdivsd  xmm0, xmm0, [rel tm_tmp]
+%endif
     mov     edi, 2
     call    write_f64_2dp
     mov     edi, 2
@@ -882,9 +936,15 @@ read_stdin_line:
 ; ----------------------------------------------------------------------------
 pick_next_token:
     lea     rax, [rel g_ctx]
+%ifdef SSE_ONLY
+    movss   xmm0, [rel opt_temp]
+    xorps   xmm1, xmm1
+    ucomiss xmm0, xmm1
+%else
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
     vucomiss xmm0, xmm1
+%endif
     ja      .sample
     mov     rdi, [rax + CTX_BUF_LOGITS]
     mov     rsi, [rax + CTX_VOCAB_SIZE]
@@ -893,7 +953,11 @@ pick_next_token:
     mov     rdi, [rax + CTX_BUF_LOGITS]
     mov     rsi, [rax + CTX_BUF_PROBS]
     mov     rdx, [rax + CTX_VOCAB_SIZE]
+%ifdef SSE_ONLY
+    movss   xmm1, [rel opt_topp]
+%else
     vmovss  xmm1, [rel opt_topp]
+%endif
     lea     rcx, [rel opt_rng]
     jmp     sample_top_p
 
@@ -984,6 +1048,7 @@ msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
+msg_err_sse:    db "error: this SSE build requires SSSE3 + SSE4.1 + SSE4.2 (e.g. Atom Z3735D or newer)", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 msg_usage:
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
