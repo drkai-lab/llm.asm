@@ -14,11 +14,14 @@ default rel
 
 %include "constants.inc"
 %include "os_constants.inc"
+%include "uefi_boot.inc"
 
 extern g_ctx
 extern g_kv8_mode
 extern g_mb_magic
 extern g_mb_info
+extern g_boot_mode
+extern g_boot_info
 extern g_has_avx2_fma
 extern g_tsc_mhz
 extern g_total_ram_mb
@@ -153,6 +156,49 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
+    ; UEFI loader path (kai/x395-uefi): the model did not arrive as a
+    ; Multiboot module — the loader placed it anywhere in RAM (possibly
+    ; above 4 GiB) and passed its 64-bit location in the boot info
+    ; block. Take it from there, skip module/fragment handling, and
+    ; join the shared flow at mem_init. The helper modules still come
+    ; from the (synthetic) Multiboot table, but their protection is
+    ; already carved out of the memory map by the loader, so
+    ; widen_span_all_modules is skipped: its convex hull would span
+    ; from the low helpers all the way up to the high model.
+    cmp     dword [rel g_boot_mode], BOOT_MODE_UEFI
+    jne     .mb_model
+
+    mov     rax, [rel g_boot_info]
+    mov     rcx, UBI_MAGIC              ; movabs: full 64-bit compare
+    cmp     [rax + UBI_OFF_MAGIC], rcx
+    jne     .err_multiboot
+    mov     r13, [rax + UBI_OFF_MODEL_PHYS] ; r13 = model base (64-bit)
+    mov     r15, [rax + UBI_OFF_MODEL_SIZE] ; r15 = model size
+    lea     r14, [r13 + r15]                ; r14 = model end
+    mov     [rel g_mod_start], r13
+    mov     [rel g_mod_end], r14
+    mov     [rel g_mod_size], r15
+    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .err_bad_magic
+    mov     qword [rel g_frag_count], 1
+    mov     qword [rel g_frag_ascending], 1
+    mov     [rel g_frag_span_start], r13
+    mov     [rel g_frag_span_end], r14
+
+    ; Diagnostic: where the model landed (evidence for >4 GiB placement)
+    lea     rdi, [rel msg_uefi_model]
+    call    console_write_cstr
+    mov     rdi, r13
+    call    write_hex64_raw
+    lea     rdi, [rel msg_uefi_size]
+    call    console_write_cstr
+    mov     rdi, r15
+    call    write_hex64_raw
+    lea     rdi, [rel msg_uefi_nl]
+    call    console_write_cstr
+    jmp     .do_mem_init
+.mb_model:
+
     ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
@@ -203,6 +249,7 @@ kernel_main:
     call    widen_span_all_modules
 
     ; 3. Initialize bare-metal physical memory bump allocator
+.do_mem_init:
     mov     rdi, r12
     mov     rsi, [rel g_frag_span_start]
     mov     rdx, [rel g_frag_span_end]
@@ -2358,6 +2405,9 @@ msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 msg_err_model_idx: db "[FATAL] model=N module index out of range (check mods count)", 10, 0
 msg_err_frags:  db "[FATAL] frags=N: fragment modules missing/empty, or model cannot be assembled in RAM (see [DIAG] dump above)", 10, 0
+msg_uefi_model: db "[uefi] model at 0x", 0
+msg_uefi_size:  db " size 0x", 0
+msg_uefi_nl:    db 10, 0
 msg_diag_mods:  db "[DIAG] module table: mods_count=0x", 0
 msg_diag_model: db " model_index=0x", 0
 msg_diag_frags: db " frags=0x", 0

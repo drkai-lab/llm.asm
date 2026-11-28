@@ -19,6 +19,7 @@
 ; ============================================================================
 
 %include "os_constants.inc"
+%include "uefi_boot.inc"
 
 extern _bss_start
 extern _bss_end
@@ -28,6 +29,7 @@ extern console_write_cstr
 extern write_hex64_raw
 
 global _start
+global uefi_entry
 global enable_avx_fpu
 global idt_load
 global gdt64_ptr
@@ -37,6 +39,8 @@ global g_mb_magic
 global g_mb_info
 global g_boot_tsc
 global g_has_avx2_fma
+global g_boot_mode
+global g_boot_info
 
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
@@ -190,6 +194,99 @@ _start:
 section .text
 bits 64
 default rel
+
+; ----------------------------------------------------------------------------
+; uefi_entry — entry point for the asm-llm UEFI loader (07-uefi-loader).
+;
+; Entered in 64-bit long mode on the loader's stack, interrupts off,
+; ExitBootServices already done, running on the firmware's identity page
+; tables. RDI = physical address of struct asmllm_boot_info, whose
+; mbi_phys field points at a synthetic Multiboot 1 info built by the
+; loader. We mirror the 32-bit _start's setup with 64-bit code: zero
+; .bss, record the boot globals (with the Multiboot magic faked so the
+; existing fbcon_init / kernel_main validation passes), build the same
+; 0..64 GiB identity page tables, switch CR3, load our GDT, and join
+; long_mode_start, which performs the shared IDT/CPU/AVX setup.
+; ----------------------------------------------------------------------------
+uefi_entry:
+    cli
+    cld
+    mov     rbp, rdi                    ; rbp = boot info ptr (preserved)
+
+    ; Zero .bss exactly like _start does
+    lea     rdi, [rel _bss_start]
+    lea     rcx, [rel _bss_end]
+    sub     rcx, rdi
+    shr     rcx, 2
+    xor     eax, eax
+    rep     stosd
+
+    ; Boot globals: UEFI mode + synthetic Multiboot info
+    mov     dword [rel g_boot_mode], BOOT_MODE_UEFI
+    mov     [rel g_boot_info], rbp
+    mov     dword [rel g_mb_magic], MB_BOOTLOADER_MAGIC
+    mov     eax, [rbp + UBI_OFF_MBI_PHYS] ; MBI is < 4 GiB by construction
+    mov     [rel g_mb_info], eax
+
+    ; Earliest RDTSC, same as _start
+    rdtsc
+    mov     [rel g_boot_tsc], eax
+    mov     [rel g_boot_tsc + 4], edx
+
+    ; Build the identity page tables (identical layout to _start:
+    ; PML4 + PDPT + 64 PD tables, 2 MiB huge pages over 0..64 GiB,
+    ; UC window at 0xFE000000..0xFFFFFFFF for APIC MMIO)
+    lea     rdi, [rel pml4_table]
+    xor     eax, eax
+    mov     ecx, (66 * 4096) / 8
+    rep     stosq
+
+    lea     rax, [rel pdpt_table]
+    or      rax, 0x03
+    lea     rdi, [rel pml4_table]
+    mov     [rdi], rax
+
+    lea     rdi, [rel pdpt_table]
+    lea     rax, [rel pd_tables]
+    or      rax, 0x03
+    mov     ecx, 64
+.uefi_fill_pdpt:
+    mov     [rdi], rax
+    add     rax, 4096
+    add     rdi, 8
+    dec     ecx
+    jnz     .uefi_fill_pdpt
+
+    lea     rdi, [rel pd_tables]
+    xor     ebx, ebx                    ; physical address (64-bit)
+    xor     ecx, ecx                    ; entry index 0..32767
+.uefi_fill_pd:
+    mov     rax, rbx
+    cmp     ecx, 2032
+    jb      .uefi_norm
+    cmp     ecx, 2048
+    jae     .uefi_norm
+    or      rax, 0x9B                   ; UC window (APIC)
+    jmp     .uefi_store
+.uefi_norm:
+    or      rax, 0x83
+.uefi_store:
+    mov     [rdi], rax
+    add     rdi, 8
+    add     rbx, 0x00200000
+    inc     ecx
+    cmp     ecx, 32768
+    jb      .uefi_fill_pd
+
+    ; Switch to the kernel page tables, load our GDT, reload CS with a
+    ; far return, and join the shared long-mode setup.
+    lea     rax, [rel pml4_table]
+    mov     cr3, rax
+    lgdt    [rel gdt64_ptr]
+    push    0x08
+    lea     rax, [rel long_mode_start]
+    push    rax
+    retfq
 
 long_mode_start:
     mov     ax, 0x10
@@ -449,3 +546,6 @@ g_boot_tsc:     resq 1
 g_mb_magic:     resd 1
 g_mb_info:      resd 1
 g_has_avx2_fma: resd 1
+g_boot_mode:    resd 1                  ; BOOT_MODE_* (uefi_boot.inc)
+alignb 8
+g_boot_info:    resq 1                  ; asmllm_boot_info phys (UEFI boot only)
