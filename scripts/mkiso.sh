@@ -75,6 +75,20 @@ fi
 #                    lines so GRUB enters a linear graphics mode that
 #                    the Multiboot video request can inherit
 #   FORCE_PATH_B=1   skip Path A even when i386-pc GRUB exists
+# Env knobs (kai/x395-net):
+#   HELPER_MODULES="a.elf b.elf"  extra files staged under
+#                    /boot/helpers/ and loaded as GRUB modules AFTER the
+#                    model (fragment) modules. The module string is the
+#                    file's basename without extension — the kernel's
+#                    helper registry uses it as the helper name
+#                    (see 02-baremetal-os/helper.asm, NET-DESIGN.md).
+HELPER_FILES=()
+if [[ -n "${HELPER_MODULES:-}" ]]; then
+    read -r -a HELPER_FILES <<< "$HELPER_MODULES"
+    for hf in "${HELPER_FILES[@]}"; do
+        [[ -f "$hf" ]] || { echo "error: helper module not found: $hf" >&2; exit 1; }
+    done
+fi
 {
     if [[ -n "${GRUB_NOSERIAL:-}" ]]; then
         if [[ -n "${GRUB_GFXMODE:-}" ]]; then
@@ -102,6 +116,12 @@ EOF
     else
         echo "    module /boot/model.asmbin"
     fi
+    if (( ${#HELPER_FILES[@]} > 0 )); then
+        for hf in "${HELPER_FILES[@]}"; do
+            hb="$(basename "$hf")"
+            echo "    module /boot/helpers/$hb ${hb%.*}"
+        done
+    fi
     cat <<'EOF'
     boot
 }
@@ -112,6 +132,16 @@ EOF
 # symlink for Path B; xorriso is invoked with -follow-links there).
 stage_model() {
     local mode="$1" src name
+    if (( ${#HELPER_FILES[@]} > 0 )); then
+        mkdir -p "$ISO_ROOT/boot/helpers"
+        for hf in "${HELPER_FILES[@]}"; do
+            if [[ "$mode" == copy ]]; then
+                cp "$hf" "$ISO_ROOT/boot/helpers/$(basename "$hf")"
+            else
+                ln -s "$(realpath "$hf")" "$ISO_ROOT/boot/helpers/$(basename "$hf")"
+            fi
+        done
+    fi
     if (( ${#FRAG_NAMES[@]} > 0 )); then
         for name in "${FRAG_NAMES[@]}"; do
             src="$FRAG_DIR/$name"
