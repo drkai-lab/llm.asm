@@ -1998,7 +1998,8 @@ msg_rcpt_tokens: db " tokens ", 0xC2, 0xB7, " ", 0   ; " tokens · "
 msg_rcpt_tps:   db " tok/s ", 0xC2, 0xB7, " ", 0     ; " tok/s · "
 msg_rcpt_end:   db " s", 10, 0
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10
+                db "Japanese IME: F9 / Ctrl+Space toggles [JP]/[EN]; romaji->kana, Space converts, 1-9/Enter confirm, Esc cancels", 10, 0
 msg_repl_prompt: db 10, "› ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
