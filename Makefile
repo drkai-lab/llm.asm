@@ -63,6 +63,9 @@ OS_OBJS := \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/kernel.o \
+	$(OS_BUILD)/helper.o \
+	$(OS_BUILD)/net.o \
+	$(OS_BUILD)/wifi.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
 	$(OS_BUILD)/tokenizer.o \

@@ -30,6 +30,10 @@ extern g_smp_online_cpus
 
 extern serial_init
 extern serial_putc
+extern helper_init
+extern helper_repl_dispatch
+extern net_init
+extern net_repl_dispatch
 extern fbcon_init
 extern g_fb_active
 extern fb_draw_saturn
@@ -192,6 +196,11 @@ kernel_main:
     jnz     .err_frag_count
     mov     [rel g_mod_size], r15       ; total across all fragments
 
+    ; kai/x395-net: widen the mem_init reserved span to cover ALL
+    ; Multiboot modules (not just the model fragments), so extra
+    ; modules such as Rust helpers are never handed to the arena.
+    call    widen_span_all_modules
+
     ; 3. Initialize bare-metal physical memory bump allocator
     mov     rdi, r12
     mov     rsi, [rel g_frag_span_start]
@@ -242,6 +251,11 @@ kernel_main:
 
     ; 6. Print colored Bare-Metal OS Boot Banner (80-column clean)
     call    print_boot_banner
+
+    ; kai/x395-net: register Rust helper modules + probe the network
+    ; stack (PCI scan; e1000 init only when such a NIC is present).
+    call    helper_init
+    call    net_init
 
     ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
     cmp     dword [rel opt_has_prompt], 0
@@ -418,7 +432,7 @@ kernel_main:
     lea     rsi, [rel cmd_bench]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_nethelper
     mov     r13, [rel opt_max_tok]
     mov     r14d, [rel opt_single_turn]
     mov     qword [rel opt_max_tok], 64
@@ -431,6 +445,18 @@ kernel_main:
     mov     [rel opt_single_turn], r14d
     mov     qword [rel g_chat_pos], 0
     jmp     .repl_loop
+
+.chk_nethelper:
+    ; kai/x395-net: /helpers, /run (helper.asm) and /net, /dhcp, /ping,
+    ; /pci, /wifi (net.asm / wifi.asm) get first refusal before /help.
+    mov     rdi, r12
+    call    helper_repl_dispatch
+    test    eax, eax
+    jnz     .repl_loop
+    mov     rdi, r12
+    call    net_repl_dispatch
+    test    eax, eax
+    jnz     .repl_loop
 
 .chk_help:
     mov     rdi, r12
@@ -649,6 +675,47 @@ resolve_fragments:
     ret
 .bad:
     mov     rax, 1
+    ret
+
+; ============================================================================
+; void widen_span_all_modules(void)
+;   In : r12 = Multiboot info ptr
+;   Widens [g_frag_span_start, g_frag_span_end) to the convex hull of
+;   every Multiboot module, so mem_init never hands ANY module's memory
+;   (model fragments, Rust helpers, future payloads) to the bump arena.
+;   GRUB loads all modules into one neighborhood, so the hull adds at
+;   most the small inter-module gaps to the reservation. Preserves
+;   r12-r15 (only rax/rcx/rsi/rdi/r8/r9 are clobbered).
+; ============================================================================
+widen_span_all_modules:
+    mov     eax, [r12 + MBI_FLAGS]
+    test    eax, 0x08
+    jz      .ret
+    mov     ecx, [r12 + MBI_MODS_COUNT]
+    test    ecx, ecx
+    jz      .ret
+    mov     esi, [r12 + MBI_MODS_ADDR]  ; rsi = &mb_module_t[0]
+    mov     r8, [rel g_frag_span_start]
+    mov     r9, [rel g_frag_span_end]
+.lp:
+    mov     edi, [rsi + MB_MOD_START]
+    mov     eax, [rsi + MB_MOD_END]
+    cmp     rax, rdi
+    jbe     .next                       ; empty module
+    cmp     rdi, r8
+    jae     .chk_end
+    mov     r8, rdi
+.chk_end:
+    cmp     rax, r9
+    jbe     .next
+    mov     r9, rax
+.next:
+    add     rsi, 16
+    dec     ecx
+    jnz     .lp
+    mov     [rel g_frag_span_start], r8
+    mov     [rel g_frag_span_end], r9
+.ret:
     ret
 
 ; ============================================================================
@@ -1998,7 +2065,7 @@ msg_rcpt_tokens: db " tokens ", 0xC2, 0xB7, " ", 0   ; " tokens · "
 msg_rcpt_tps:   db " tok/s ", 0xC2, 0xB7, " ", 0     ; " tok/s · "
 msg_rcpt_end:   db " s", 10, 0
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /helpers, /run, /net, /dhcp, /ping, /pci, /wifi, /halt, /help)", 10, 0
 msg_repl_prompt: db 10, "› ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
