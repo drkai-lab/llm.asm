@@ -51,6 +51,7 @@ extern timer_ns
 extern qemu_shutdown
 
 extern mem_init
+extern sys_mmap_anon
 extern smp_init
 extern tp_shutdown
 extern model_init
@@ -193,7 +194,7 @@ kernel_main:
     ; of them (not just fragment 0).
     call    resolve_fragments
     test    rax, rax
-    jnz     .err_frag_count
+    jnz     .err_frag_layout
     mov     [rel g_mod_size], r15       ; total across all fragments
 
     ; kai/x395-net: widen the mem_init reserved span to cover ALL
@@ -214,17 +215,24 @@ kernel_main:
     ; exceeds the largest free RAM region mem_init just found). Failing
     ; here with a clear message beats an arena OOM or a wild write later.
     call    check_model_fits
+    cmp     rax, 2
+    je      .err_frag_layout            ; fragments cannot be assembled at all
     test    rax, rax
     jnz     .err_too_large
 
-    ; Fragmented model: compact the fragments in place inside their
-    ; reserved span, so the model becomes one contiguous image starting
-    ; at fragment 0's base (r13 unchanged). No heap memory is needed for
-    ; the assembled copy — with a >2 GiB model a separate copy plus the
-    ; fragments plus the arena would not fit in real RAM budgets.
+    ; Fragmented model: make the model one contiguous image. The
+    ; strategy was chosen by check_model_fits ([g_frag_mode]): copy the
+    ; fragments in module-list order into one fresh bump-arena
+    ; allocation (address order of the loaded fragments is irrelevant),
+    ; or — only when that copy cannot fit and the fragments happen to
+    ; lie in ascending address order — compact them in place inside
+    ; their reserved span. See assemble_fragments.
     cmp     qword [rel g_frag_count], 1
     je      .model_contiguous
     call    assemble_fragments
+    test    rax, rax
+    jnz     .err_frag_layout            ; defensive: the fit check vouched for it
+    mov     [rel g_mod_start], r13      ; copy mode relocates the base
     lea     r14, [r13 + r15]            ; assembled end = base + total size
     mov     [rel g_mod_end], r14
 .model_contiguous:
@@ -499,6 +507,9 @@ kernel_main:
 .err_bad_model_idx:
     lea     rdi, [rel msg_err_model_idx]
     jmp     .fatal
+.err_frag_layout:
+    call    dump_module_table           ; hex dump of every module first
+    jmp     .err_frag_count
 .err_frag_count:
     lea     rdi, [rel msg_err_frags]
     jmp     .fatal
@@ -617,16 +628,29 @@ select_model_module:
 ;        [g_mod_index] = fragment 0 index, [opt_frags] = requested count
 ;   Out: rax = 0 -> r15 = total model size (sum of fragment sizes),
 ;             [g_frag_count] = effective count,
-;             [g_frag_span_start]/[g_frag_span_end] = reserved span
-;             covering all fragments (== fragment 0's range when N == 1)
-;        rax = 1 -> frags=N asks for modules that do not exist, a
-;             fragment is empty, or the fragments are not in strictly
-;             ascending, non-overlapping address order
+;             [g_frag_span_start]/[g_frag_span_end] = reserved span =
+;             convex hull of all fragments (== fragment 0's range when
+;             N == 1), [g_frag_ascending] = 1 iff the fragments also lie
+;             in strictly ascending, non-overlapping address order
+;        rax = 1 -> frags=N asks for modules that do not exist, or a
+;             fragment is empty
 ;   Preserves r12, r13, r14.
 ;
-; The ascending-order requirement is what makes the in-place compaction
-; in assemble_fragments safe; GRUB loads modules in list order at
-; increasing addresses, so this holds for any mkiso.sh-produced ISO.
+; Only the module LIST order is trusted here: fragment i of the model
+; is the i-th module after the model module, which is how mkiso.sh
+; writes grub.cfg. The ADDRESS order is NOT trusted. The original code
+; required ascending addresses because assemble_fragments compacted
+; the fragments in place, assuming "GRUB loads modules in list order
+; at increasing addresses". That assumption broke on the real ThinkPad
+; X395 (UEFI GRUB): the boot stopped at this check even though the ISO
+; was byte-identical to the QEMU-verified one. Address order is now
+; only recorded ([g_frag_ascending]) so check_model_fits can fall back
+; to in-place compaction when a fresh contiguous copy does not fit;
+; the preferred strategy copies the fragments, in list order, into one
+; fresh arena allocation, which works at any placement (see
+; assemble_fragments). What still cannot be salvaged here is a
+; fragment GRUB failed to load at all (missing from the table or
+; zero-length): those cases keep failing, now with a module dump.
 ; ============================================================================
 resolve_fragments:
     mov     rax, [rel opt_frags]
@@ -637,6 +661,7 @@ resolve_fragments:
     mov     [rel g_frag_count], rax
     mov     [rel g_frag_span_start], r13
     mov     [rel g_frag_span_end], r14
+    mov     qword [rel g_frag_ascending], 1
     mov     r15, r14
     sub     r15, r13                    ; total = fragment 0 size
     cmp     rax, 1
@@ -662,12 +687,22 @@ resolve_fragments:
     cmp     r9, r8
     jbe     .bad                        ; empty fragment
     cmp     r8, r10
-    jb      .bad                        ; overlaps / not ascending order
+    jae     .asc_ok
+    mov     qword [rel g_frag_ascending], 0  ; overlaps / not ascending
+.asc_ok:
     mov     rax, r9
     sub     rax, r8
     add     r15, rax                    ; total += fragment size
     mov     r10, r9
+    ; widen the reserved span to the hull of all fragments so far
+    cmp     r8, [rel g_frag_span_start]
+    jae     .span_hi
+    mov     [rel g_frag_span_start], r8
+.span_hi:
+    cmp     r9, [rel g_frag_span_end]
+    jbe     .span_ok
     mov     [rel g_frag_span_end], r9
+.span_ok:
     inc     rsi
     jmp     .frag_lp
 .ok:
@@ -675,6 +710,76 @@ resolve_fragments:
     ret
 .bad:
     mov     rax, 1
+    ret
+
+; ============================================================================
+; void dump_module_table(void)
+;   In : r12 = Multiboot info ptr
+;   Diagnostic dump printed before the frags FATAL: mods_count, the
+;   model module index and the requested fragment count, then one line
+;   per module (index, start, end, size — all hex). Goes to the console
+;   (framebuffer or VGA) AND the serial port, because
+;   console_write_cstr / write_hex64_raw drive both. A photo of the
+;   screen (or a serial log) then distinguishes the failure shapes:
+;   a module missing from the list or with size 0 (GRUB did not load
+;   that fragment), a truncated size (media / write problem), or sane
+;   sizes at unexpected addresses (firmware allocator placement).
+;   Preserves r12-r15.
+; ============================================================================
+dump_module_table:
+    push    rbx
+    push    r13
+    push    r14
+    push    r15
+    mov     dil, VGA_ATTR_RED
+    call    vga_set_color
+    lea     rdi, [rel msg_diag_mods]
+    call    console_write_cstr
+    mov     edi, [r12 + MBI_MODS_COUNT]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_model]
+    call    console_write_cstr
+    mov     rdi, [rel g_mod_index]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_frags]
+    call    console_write_cstr
+    mov     rdi, [rel opt_frags]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_nl]
+    call    console_write_cstr
+    xor     ebx, ebx                    ; rbx = module index
+    mov     r13d, [r12 + MBI_MODS_ADDR] ; r13 = &mb_module_t[0]
+    mov     r14d, [r12 + MBI_MODS_COUNT] ; r14 = mods_count
+.mod_lp:
+    cmp     rbx, r14
+    jae     .done
+    lea     rdi, [rel msg_diag_mod]
+    call    console_write_cstr
+    mov     rdi, rbx
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_start]
+    call    console_write_cstr
+    mov     edi, [r13 + MB_MOD_START]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_end]
+    call    console_write_cstr
+    mov     edi, [r13 + MB_MOD_END]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_size]
+    call    console_write_cstr
+    mov     edi, [r13 + MB_MOD_END]
+    sub     edi, [r13 + MB_MOD_START]
+    call    write_hex64_raw
+    lea     rdi, [rel msg_diag_nl]
+    call    console_write_cstr
+    add     r13, 16
+    inc     rbx
+    jmp     .mod_lp
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbx
     ret
 
 ; ============================================================================
@@ -719,21 +824,40 @@ widen_span_all_modules:
     ret
 
 ; ============================================================================
-; void assemble_fragments(void)
-;   In : r12 = Multiboot info ptr, r13 = fragment 0 base (= span base),
-;        [g_mod_index], [g_frag_count] (both already validated by
-;        resolve_fragments: ascending, non-overlapping, non-empty)
-;   Compacts the fragments in place: fragment i is moved down to
-;   span_base + (sum of sizes of fragments 0..i-1). Because every
-;   fragment starts at or after the end of the previous one, the
-;   destination cursor never passes the source of the fragment being
-;   moved and never reaches a fragment that has not been moved yet, so
-;   a plain forward copy is safe. After this call the model is one
-;   contiguous image at r13 with total size r15, and the tail of the
-;   span (the former inter-fragment gaps) is simply unused.
-;   Preserves r12, r13, r15.
+; uint64 assemble_fragments(void)
+;   In : r12 = Multiboot info ptr, r13 = fragment 0 base, r15 = total
+;        model size, [g_mod_index], [g_frag_count] (validated by
+;        resolve_fragments: all fragments exist and are non-empty),
+;        [g_frag_mode] = strategy chosen by check_model_fits
+;   Out: rax = 0 -> the model is one contiguous image at r13 with total
+;             size r15 (r13 is RELOCATED in copy mode; the caller
+;             re-derives the end from r13 + r15)
+;        rax = 1 -> assembly failed (only reachable defensively: the
+;             fit check already vouched for the chosen strategy)
+;   Preserves r12, r15.
+;
+; Strategy 1 (copy, [g_frag_mode] = 1, preferred): allocate the total
+; size from the bump arena and copy the fragments into it strictly in
+; module-list order. The source fragments may sit anywhere in RAM, in
+; any address order — only the list order carries meaning. The arena
+; allocation is disjoint from the module span, so every copy is
+; between non-overlapping regions. The original fragments stay
+; reserved (their span is never handed to the arena), which wastes
+; their bytes but keeps every other module (helpers) untouched.
+;
+; Strategy 2 (in-place, [g_frag_mode] = 2, fallback): the historic
+; compaction. Fragment i is moved down to span_base + (sum of sizes
+; of fragments 0..i-1). Safe only because resolve_fragments verified
+; ascending, non-overlapping addresses ([g_frag_ascending] = 1): the
+; destination cursor never passes the source of the fragment being
+; moved and never reaches a fragment that has not been moved yet, so
+; a plain forward copy is safe. The tail of the span (the former
+; inter-fragment gaps) is simply unused.
 ; ============================================================================
 assemble_fragments:
+    cmp     qword [rel g_frag_mode], 1
+    je      .copy_mode
+    ; ---- in-place compaction (mode 2) ----
     push    rbx
     push    r14
     mov     rbx, r13                    ; rbx = destination cursor
@@ -780,6 +904,64 @@ assemble_fragments:
     vzeroupper
     pop     r14
     pop     rbx
+    xor     eax, eax
+    ret
+    ; ---- copy to a fresh contiguous arena allocation (mode 1) ----
+.copy_mode:
+    push    rbx
+    push    r13
+    push    r14
+    mov     rdi, r15                    ; total model size
+    call    sys_mmap_anon               ; rax = dst (64B-aligned) or -1
+    cmp     rax, -1
+    je      .copy_fail
+    mov     rbx, rax                    ; rbx = destination cursor
+    mov     r13, rax                    ; new model base (returned in r13)
+    mov     r11d, [r12 + MBI_MODS_ADDR] ; r11 = &mb_module_t[0]
+    mov     r14, [rel g_mod_index]      ; r14 = current module index
+    mov     r10, r14
+    add     r10, [rel g_frag_count]     ; r10 = end index (exclusive)
+.copy_lp:
+    cmp     r14, r10
+    jae     .copy_done
+    mov     rax, r14
+    shl     rax, 4
+    add     rax, r11
+    mov     esi, [rax + MB_MOD_START]   ; rsi = fragment start (zero-extended)
+    mov     r8d, [rax + MB_MOD_END]
+    sub     r8, rsi                     ; r8 = fragment length
+    mov     rdi, rbx                    ; rdi = destination cursor
+    mov     rax, r8
+    shr     rax, 6                      ; rax = 64-byte block count
+    jz      .copy_tail
+.copy_blk:                              ; disjoint regions: direction-free
+    vmovdqu ymm0, [rsi]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], ymm1
+    add     rsi, 64
+    add     rdi, 64
+    dec     rax
+    jnz     .copy_blk
+.copy_tail:
+    mov     rcx, r8
+    and     rcx, 63
+    rep     movsb                       ; leaves rdi = dst + length
+    mov     rbx, rdi
+    inc     r14
+    jmp     .copy_lp
+.copy_done:
+    vzeroupper
+    pop     r14
+    pop     rax                         ; discard saved frag-0 base
+    pop     rbx
+    xor     eax, eax
+    ret
+.copy_fail:
+    pop     r14
+    pop     r13                         ; restore original fragment 0 base
+    pop     rbx
+    mov     eax, 1
     ret
 
 ; ============================================================================
@@ -788,8 +970,11 @@ assemble_fragments:
 ; uint64 check_model_fits(void)
 ;   In : r13 = selected model base (valid ASML header), r15 = model size,
 ;        mem_init has run (g_heap_base/g_heap_end/g_total_ram_mb are set)
-;   Out: rax = 0 -> fits; rax = 1 -> too large ([g_fit_need_mb] and
-;        [g_fit_have_mb] describe the failing comparison, in MiB)
+;   Out: rax = 0 -> fits ([g_frag_mode] = fragment strategy, frags > 1);
+;        rax = 1 -> too large ([g_fit_need_mb] and [g_fit_have_mb]
+;        describe the failing comparison, in MiB);
+;        rax = 2 -> the fragments can neither be copied nor compacted
+;        in place (caller dumps the module table + frags FATAL)
 ;
 ; Arena estimate — mirrors the ALLOC_BUF accounting in model_init
 ; (shared/transformer.asm), with the same max_seq rule (cmdline ctx=
@@ -817,11 +1002,13 @@ assemble_fragments:
 ;   2. model_span + arena_est <= total usable RAM (sum of Multiboot mmap
 ;      type-1 lengths, via g_total_ram_mb): the model sits zero-copy in
 ;      RAM next to the arena, so both must coexist in installed memory.
-;      model_span is the fragment span (== model size for frags=1); a
-;      fragmented model is compacted in place inside its span, so no
-;      extra assembled-copy term is needed.
+;      model_span is the fragment span (== model size for frags=1).
 ;      (Kernel image, page tables and stacks also live in RAM; the
 ;      64 MiB margin above is what covers them in this approximation.)
+; For frags > 1 this function first picks the assembly strategy (see
+; the strategy-selection block below): the copy strategy charges the
+; heap total+arena instead of running comparisons 1-2 as-is, and the
+; in-place strategy runs them exactly as written above.
 ; ============================================================================
 check_model_fits:
     ; Load header dimensions into scratch slots
@@ -918,6 +1105,42 @@ check_model_fits:
     add     rcx, 64 * 1024 * 1024       ; safety margin (see header comment)
     mov     [rel fit_arena], rcx
 
+    ; Fragment strategy selection (frags > 1 only; frags=1 keeps the
+    ; historic checks below with [g_frag_mode] = 0). Copy mode (1) is
+    ; preferred: the heap must hold the assembled model PLUS the arena
+    ; (heap >= total + arena) and total RAM must hold the fragment
+    ; span + the copy + the arena; both together imply the two checks
+    ; below, so copy mode returns success immediately. When the copy
+    ; cannot fit, in-place compaction (2) remains possible iff the
+    ; fragments lie in ascending address order ([g_frag_ascending]);
+    ; the checks below are then the historic ones. When neither works
+    ; the model size is not the problem, so return 2 and let the
+    ; caller dump the module table and raise the frags FATAL.
+    mov     qword [rel g_frag_mode], 0
+    cmp     qword [rel g_frag_count], 1
+    je      .checks
+    mov     rax, [rel g_heap_end]
+    sub     rax, [rel g_heap_base]      ; rax = heap size
+    mov     rdx, r15
+    add     rdx, rcx                    ; rdx = total + arena
+    cmp     rax, rdx
+    jb      .no_copy                    ; heap too small for copy + arena
+    mov     rax, [rel g_total_ram_mb]
+    shl     rax, 20
+    mov     rdx, [rel g_frag_span_end]
+    sub     rdx, [rel g_frag_span_start]
+    add     rdx, r15
+    add     rdx, rcx                    ; rdx = span + total + arena
+    cmp     rdx, rax
+    ja      .no_copy                    ; total RAM too small for both copies
+    mov     qword [rel g_frag_mode], 1
+    xor     eax, eax
+    ret
+.no_copy:
+    cmp     qword [rel g_frag_ascending], 0
+    je      .cannot_assemble
+    mov     qword [rel g_frag_mode], 2
+.checks:
     ; Check 1: arena vs largest free region (mem_init heap)
     mov     rax, [rel g_heap_end]
     sub     rax, [rel g_heap_base]
@@ -927,10 +1150,11 @@ check_model_fits:
     ; Check 2: reserved model span + arena vs total usable RAM.
     ; The span is the whole fragment range [g_frag_span_start,
     ; g_frag_span_end) — for frags=1 it is exactly the module, i.e. the
-    ; model size r15, so this is the historic check. For frags>1 the
-    ; model is compacted in place inside the span (assemble_fragments),
-    ; so no second copy is charged here; the span (model bytes plus the
-    ; small inter-fragment gaps) is the model's true RAM footprint.
+    ; model size r15, so this is the historic check. For frags>1 in
+    ; in-place mode the model is compacted inside the span
+    ; (assemble_fragments), so no second copy is charged here; the
+    ; span (model bytes plus the small inter-fragment gaps) is the
+    ; model's true RAM footprint.
     mov     rax, [rel g_total_ram_mb]
     shl     rax, 20
     mov     rdx, [rel g_frag_span_end]
@@ -940,6 +1164,10 @@ check_model_fits:
     ja      .too_large_total
 
     xor     eax, eax
+    ret
+
+.cannot_assemble:
+    mov     eax, 2
     ret
 
 .too_large_arena:
@@ -2129,7 +2357,15 @@ msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 msg_err_model_idx: db "[FATAL] model=N module index out of range (check mods count)", 10, 0
-msg_err_frags:  db "[FATAL] frags=N: missing, empty or non-ascending fragment modules after the model module", 10, 0
+msg_err_frags:  db "[FATAL] frags=N: fragment modules missing/empty, or model cannot be assembled in RAM (see [DIAG] dump above)", 10, 0
+msg_diag_mods:  db "[DIAG] module table: mods_count=0x", 0
+msg_diag_model: db " model_index=0x", 0
+msg_diag_frags: db " frags=0x", 0
+msg_diag_mod:   db "[DIAG] mod 0x", 0
+msg_diag_start: db " start=0x", 0
+msg_diag_end:   db " end=0x", 0
+msg_diag_size:  db " size=0x", 0
+msg_diag_nl:    db 10, 0
 msg_err_large1: db "[FATAL] Model too large for installed RAM (need ~", 0
 msg_err_large2: db " MiB, have ", 0
 msg_err_large3: db " MiB) - pick a smaller model or add RAM", 10, 0
@@ -2148,6 +2384,8 @@ opt_frags:        resq 1                ; cmdline frags=N (default 1)
 g_frag_count:     resq 1                ; effective fragment count
 g_frag_span_start: resq 1               ; reserved span covering all fragments
 g_frag_span_end:  resq 1
+g_frag_ascending: resq 1                ; 1 iff fragments ascend in RAM (list order)
+g_frag_mode:      resq 1                ; assembly strategy: 0 contiguous, 1 copy, 2 in-place
 
 ; Phase A fit-check scratch + results
 fit_dim:          resq 1
