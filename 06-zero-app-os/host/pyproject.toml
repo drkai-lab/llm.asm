@@ -1,0 +1,9 @@
+[project]
+name = "zero-app-remote"
+version = "0.1.0"
+description = "Host bridge and mock OpenAI server for Zero-App OS"
+requires-python = ">=3.11"
+dependencies = ["openai>=1.40"]
+
+[tool.uv]
+package = false

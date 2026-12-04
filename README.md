@@ -132,6 +132,10 @@ python3 verifier/kvm_verifier.py --selftest
 
 Full architecture, QEMU nested-SVM + VNC demo, SFT/GRPO training, and KVM verifier guide: **[04-ring1-kernel-surgeon/README.md](04-ring1-kernel-surgeon/README.md)**.
 
+### 5. Zero-App OS remote backend (`06-zero-app-os/`)
+
+`make` in `06-zero-app-os` stays pure NASM and keeps the on-device MiniCPM5-2B path. `backend=remote` sends generation and the fault `PATCH` loop to any OpenAI-compatible Chat Completions API, either through a COM2 host bridge (`uv` + the OpenAI Python client) or, with `make NET=1`, through lwIP and BearSSL on virtio-net. `remote_only=1` boots with no weights for machines that cannot run the local model. Setup, the T100TAL / X395 notes, and the Wi-Fi identification limits are in **[06-zero-app-os/README.md](06-zero-app-os/README.md)**.
+
 ---
 
 ## Repository Layout
