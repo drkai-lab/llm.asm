@@ -1,8 +1,9 @@
-; PCI enumeration and Wi-Fi identification.
-; Boot log lines are the IDs to confirm a T100 (Bay Trail SDHCI; Broadcom Wi-Fi
-; is SDIO behind it) or an X395 (Intel 9260 / AX200 / AX210).
+; PCI enumeration. Confirmed machines:
+;   X395 20NLS0CM00: Intel AC 9260 iwm(4) 8086:2526 subsys 8086:0014 rev 29,
+;                    RTL8168 re(4) 10ec:8168 subsys 17aa:5126 rev 0e.
+;   T100TAL: BCM43340/2 is SDIO 02d0:a94d behind ACPI sdhci_acpi, not PCI.
 ; No firmware load, scan, WPA, or association. CSR_HW_REV is a real MMIO read
-; on a known Intel WLAN BAR and has not been run on those machines.
+; on a known Intel WLAN BAR and has not been run on the X395.
 bits 64
 default rel
 
@@ -156,10 +157,12 @@ report_fn:
     call    console_write_cstr
     call    name_intel
     inc     dword [rel g_wifi_count]
+    call    print_rev_subsys
     jmp     .nl
 .wired:
     lea     rdi, [rel msg_wired]
     call    console_write_cstr
+    call    print_rev_subsys
     jmp     .nl
 .chk_sd:
     mov     eax, r15d
@@ -172,6 +175,7 @@ report_fn:
     jne     .nl
     lea     rdi, [rel msg_sdhci]
     call    console_write_cstr
+    call    print_rev_subsys
     jmp     .nl
 .chk_bay:
     mov     eax, r14d
@@ -273,6 +277,81 @@ name_intel:
     pop     rbx
     ret
 
+; rbx/r12/r13 = bus/dev/fn, r14 = vendor:device, r15 = class/rev (rev in the low byte).
+; Prints " rev XX subsys VVVV:DDDD" and records an exact X395 match.
+print_rev_subsys:
+    push    rbx
+    push    r12
+    push    r13
+    mov     dword [rel g_tmp_id], r14d
+    mov     al, r15b
+    mov     byte [rel g_tmp_rev], al
+    lea     rdi, [rel msg_rev]
+    call    console_write_cstr
+    movzx   eax, byte [rel g_tmp_rev]
+    call    put_hex8
+    mov     edi, ebx
+    mov     esi, r12d
+    mov     edx, r13d
+    mov     ecx, 0x2C
+    call    pci_cfg_read
+    mov     dword [rel g_tmp_sub], eax
+    lea     rdi, [rel msg_sub]
+    call    console_write_cstr
+    mov     edi, dword [rel g_tmp_sub]
+    call    put_hex16
+    mov     edi, ':'
+    call    console_putc
+    mov     edi, dword [rel g_tmp_sub]
+    shr     edi, 16
+    call    put_hex16
+
+    mov     eax, dword [rel g_tmp_id]
+    cmp     ax, 0x8086
+    jne     .rtl
+    shr     eax, 16
+    cmp     ax, 0x2526
+    jne     .out
+    mov     byte [rel g_saw_9260], 1
+    mov     eax, dword [rel g_tmp_sub]
+    cmp     ax, 0x8086
+    jne     .out
+    shr     eax, 16
+    cmp     ax, 0x0014
+    jne     .out
+    cmp     byte [rel g_tmp_rev], 0x29
+    jne     .out
+    mov     byte [rel g_saw_9260_x395], 1
+    lea     rdi, [rel msg_tag_x395]
+    call    console_write_cstr
+    jmp     .out
+.rtl:
+    mov     eax, dword [rel g_tmp_id]
+    cmp     ax, 0x10EC
+    jne     .out
+    shr     eax, 16
+    cmp     ax, 0x8168
+    jne     .out
+    mov     byte [rel g_saw_rtl], 1
+    lea     rdi, [rel msg_rtl]
+    call    console_write_cstr
+    mov     eax, dword [rel g_tmp_sub]
+    cmp     ax, 0x17AA
+    jne     .out
+    shr     eax, 16
+    cmp     ax, 0x5126
+    jne     .out
+    cmp     byte [rel g_tmp_rev], 0x0E
+    jne     .out
+    mov     byte [rel g_saw_rtl_x395], 1
+    lea     rdi, [rel msg_tag_x395]
+    call    console_write_cstr
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 pci_scan_report:
     push    rbx
     push    rbp
@@ -280,6 +359,10 @@ pci_scan_report:
     push    r13
     mov     dword [rel g_pci_count], 0
     mov     dword [rel g_wifi_count], 0
+    mov     byte [rel g_saw_9260], 0
+    mov     byte [rel g_saw_9260_x395], 0
+    mov     byte [rel g_saw_rtl], 0
+    mov     byte [rel g_saw_rtl_x395], 0
     lea     rdi, [rel msg_hdr]
     call    console_write_cstr
     xor     ebx, ebx
@@ -348,9 +431,40 @@ pci_scan_report:
     jne     .have
     lea     rdi, [rel msg_none]
     call    console_write_cstr
-    jmp     .ret
+    jmp     .expect
 .have:
     lea     rdi, [rel msg_honest]
+    call    console_write_cstr
+.expect:
+    cmp     byte [rel g_saw_9260_x395], 0
+    jne     .wseen
+    cmp     byte [rel g_saw_9260], 0
+    jne     .wother
+    lea     rdi, [rel msg_x395_wifi_miss]
+    jmp     .wprint
+.wseen:
+    lea     rdi, [rel msg_x395_wifi_seen]
+    jmp     .wprint
+.wother:
+    lea     rdi, [rel msg_x395_wifi_other]
+.wprint:
+    call    console_write_cstr
+    cmp     byte [rel g_saw_rtl_x395], 0
+    jne     .rseen
+    cmp     byte [rel g_saw_rtl], 0
+    jne     .rother
+    lea     rdi, [rel msg_x395_rtl_miss]
+    jmp     .rprint
+.rseen:
+    lea     rdi, [rel msg_x395_rtl_seen]
+    jmp     .rprint
+.rother:
+    lea     rdi, [rel msg_x395_rtl_other]
+.rprint:
+    call    console_write_cstr
+    lea     rdi, [rel msg_t100]
+    call    console_write_cstr
+    lea     rdi, [rel msg_t100b]
     call    console_write_cstr
 .ret:
     pop     r13
@@ -362,6 +476,13 @@ pci_scan_report:
 section .data
 g_pci_count:    dd 0
 g_wifi_count:   dd 0
+g_saw_9260:     db 0
+g_saw_9260_x395: db 0
+g_saw_rtl:      db 0
+g_saw_rtl_x395: db 0
+g_tmp_id:       dd 0
+g_tmp_sub:      dd 0
+g_tmp_rev:      db 0
 
 section .rodata
 hexdig:     db "0123456789abcdef"
@@ -370,14 +491,26 @@ msg_pci:    db "[pci] ", 0
 msg_class:  db " class ", 0
 msg_wlan:   db " wireless", 0
 msg_wired:  db " ethernet", 0
-msg_sdhci:  db " SDHCI (T100 Broadcom Wi-Fi, if fitted, is SDIO behind this host)", 0
-msg_bay:    db " Bay Trail SDHCI", 0
+msg_sdhci:  db " SDHCI", 0
+msg_bay:    db " Bay Trail SDHCI PCI (T100TAL BCM43340 is ACPI SDIO, not this function)", 0
+msg_rev:    db " rev ", 0
+msg_sub:    db " subsys ", 0
+msg_tag_x395: db " X395", 0
+msg_rtl:    db " RTL8168 re(4)", 0
 msg_hwrev:  db " HW_REV=", 0
 msg_sum1:   db "[pci] count=0x", 0
 msg_sum2:   db 10, "[wifi] ", 0
-msg_none:   db "no PCI class 02:80 function. SDIO devices are not PCI functions.", 10, 0
+msg_none:   db "no PCI class 02:80 function.", 10, 0
 msg_honest: db "wireless PCI function listed above. Firmware, scan, WPA and association are not implemented.", 10, 0
-id_9260:    db " Intel-AC-9260 iwm (X395 candidate)", 0
+msg_x395_wifi_seen: db "[hw] X395 Wi-Fi Intel-AC-9260 iwm(4) 8086:2526 subsys 8086:0014 rev 29: seen", 10, 0
+msg_x395_wifi_other: db "[hw] X395 Wi-Fi Intel-AC-9260 iwm(4) 8086:2526 subsys 8086:0014 rev 29: 9260 present, subsys/rev differ", 10, 0
+msg_x395_wifi_miss: db "[hw] X395 Wi-Fi Intel-AC-9260 iwm(4) 8086:2526 subsys 8086:0014 rev 29 fw iwlwifi-9260-th-b0-jf-b0 (OpenBSD iwm-9260, not iwx): not in this PCI scan", 10, 0
+msg_x395_rtl_seen: db "[hw] X395 wired RTL8168 re(4) 10ec:8168 subsys 17aa:5126 rev 0e: seen", 10, 0
+msg_x395_rtl_other: db "[hw] X395 wired RTL8168 re(4) 10ec:8168 subsys 17aa:5126 rev 0e: 8168 present, subsys/rev differ", 10, 0
+msg_x395_rtl_miss: db "[hw] X395 wired RTL8168 re(4) 10ec:8168 subsys 17aa:5126 rev 0e: not in this PCI scan", 10, 0
+msg_t100:   db "[hw] T100TAL Wi-Fi BCM43340/2 SDIO 02d0:a94d F1@0x18000000=0x1602a94c chip 0xa94c rev 2 fw brcmfmac43340-sdio.bin", 10, 0
+msg_t100b:  db "[hw] T100TAL SD host ACPI sdhci_acpi (not PCI). SDIO fn 1+2 WLAN, fn 3 BT class 02. NVRAM: EFI var nvram GUID 74b00bd9-805a-4d61-b51f-43268123d113", 10, 0
+id_9260:    db " Intel-AC-9260 iwm(4)", 0
 id_ax200:   db " Intel-AX200 iwx", 0
 id_ax210:   db " Intel-AX210 iwx", 0
 id_ax201:   db " Intel-AX201 iwx", 0

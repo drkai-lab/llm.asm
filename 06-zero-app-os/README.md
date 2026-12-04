@@ -178,29 +178,35 @@ There is no hard dependency on PS/2. If port `0x64` reads as `0xFF`, the 8042 se
 
 ### Wi-Fi: what is real, what is not
 
-On boot the kernel scans PCI and prints `vendor:device class:subclass`. Known Intel WLAN IDs are named (9260 `8086:2526`, AX200 `8086:2723`, AX210 `8086:2725`, AX201, 8260/8265, 7265). A memory BAR in the MMIO hole is enabled for decoding and `CSR_HW_REV` is read. That read has **not** been executed on the X395. Class `08:05` and Bay Trail SDHCI IDs (`8086:0f14`, `0f16`, `0f50`) are labeled as the SD host a Broadcom SDIO function would sit behind. The SDIO function itself is not enumerated.
+On boot the kernel scans PCI and prints `vendor:device class:subclass`, plus `rev` and `subsys` on network and SDHCI functions. It then prints one line per confirmed target and says whether that exact ID was in the scan.
 
-Linux `iwlwifi` was rejected as the port base: it is GPL and it is not a driver, it is a client of `mac80211`/`cfg80211`. The right bases are ISC and smaller: OpenBSD `iwx(4)` (AX200/AX201/AX210) and `iwm(4)` (9260 and older), with `net80211` for the WPA2 handshake, and OpenBSD `bwfm(4)` plus `sdhc(4)` for the T100's likely BCM43340/43341. Those trees are not linked. Firmware from `linux-firmware` is not vendored; a later port should take it as a Multiboot module the way the model weights already work. `wifi` does not pretend to associate.
+Confirmed on the machines:
 
-Until that port lands, the tested way to reach an OpenAI-compatible endpoint from this kernel is virtio-net (QEMU) or the COM2 bridge. On the two real machines there is no virtio-net and no second serial unless you add one, so generation there still needs the iwx or bwfm port.
+| Machine | Device | ID the boot log matches |
+| --- | --- | --- |
+| X395 `20NLS0CM00`, Ryzen 5 PRO 3500U, 13.9 GB (AVX2/FMA/F16C, the built-in model can run) | Intel Wireless-AC 9260 160 MHz | `8086:2526` subsys `8086:0014` rev `29`. OpenBSD driver is **iwm(4)** with firmware `iwm-9260`, not iwx(4). Linux firmware is `iwlwifi-9260-th-b0-jf-b0-*.ucode`. |
+| X395 | Realtek RTL8168 GbE | `10ec:8168` subsys `17aa:5126` rev `0e`. OpenBSD driver is re(4). |
+| T100TAL, Atom Z3735D, 32-bit UEFI | Broadcom BCM43340/2 on SDIO (module AP6234) | SDIO vendor `02d0` device `a94d`. F1 signature at `0x18000000` is `0x1602a94c` (chip `0xa94c`, rev 2). Functions `:1` and `:2` are WLAN, `:3` is Bluetooth (class `02`). Firmware `brcmfmac43340-sdio.bin` (no clm_blob). |
 
-Identify the chips under Linux:
+The T100TAL SDIO host is ACPI `sdhci_acpi` (Bay Trail). It is not a PCI network function, and on that board it is not the PCI SDHCI IDs `8086:0f14` / `0f16` / `0f50`. Those PCI IDs are still labeled if some other machine has them. The only wired NIC Linux saw on the T100TAL was a USB ethernet (`enp0s20u1c2`).
+
+The board NVRAM is not a file in `/lib/firmware`. Linux read EFI variable `nvram`, GUID `74b00bd9-805a-4d61-b51f-43268123d113` (`brcmf_fw_nvram_from_efi`). Strip the 4-byte efivarfs attribute header:
 
 ```bash
-# X395 (expect Intel 9260 8086:2526, or AX200/AX210, or Realtek RTL8822BE)
-lspci -nn | grep -iE 'network|ethernet|wireless'
-dmesg | grep -iE 'iwlwifi|iwlmvm|rtw88|8822'
-
-# T100TAL (expect Bay Trail SDHCI plus a Broadcom SDIO function)
-lspci -nn
-ls -l /sys/bus/sdio/devices/
-for d in /sys/bus/sdio/devices/*; do echo "$d $(cat $d/vendor) $(cat $d/device)"; done
-dmesg | grep -iE 'brcm|sdhci|mmc'
+EFI=/sys/firmware/efi/efivars/nvram-74b00bd9-805a-4d61-b51f-43268123d113
+dd if="$EFI" bs=1 skip=4 of=brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
+grep -E '^(manfid|prodid|vendid|devid|boardtype|boardrev)=' brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
 ```
+
+The extracted text starts with `manfid=0x2d0`, `prodid=0x0653`, `vendid=0x14e4`, `devid=0x4386`, `boardtype=0x0653`, `boardrev=0x1203`, and the header names AP6234. Pass that file and `brcmfmac43340-sdio.bin` as Multiboot modules when the bwfm port loads firmware. The NVRAM is board calibration, not an API key. It is not committed here.
+
+Linux `iwlwifi` was rejected as the port base: it is GPL and it is a client of `mac80211`/`cfg80211`. The ISC bases are OpenBSD `iwm(4)` plus `net80211` for the 9260 (this is the X395 port), `iwx(4)` only if a later machine is AX200/AX210, and `bwfm(4)` plus `sdhc(4)` for the BCM43340. None of those trees are linked. `wifi` does not associate. `CSR_HW_REV` is read when an Intel WLAN BAR is mapped; that read has not run on the X395. re(4) for the RTL8168 is not linked either.
+
+Until a driver lands, the tested way to reach an OpenAI-compatible endpoint is virtio-net (QEMU) or the COM2 bridge. The X395 and the T100TAL have neither unless you add a serial port.
 
 ### Limits (tested vs not)
 
-Tested in QEMU without KVM: pure `make` selftest 6/6; PCI ID dump; `remote_only` skips the local model; virtio-net DHCP `10.0.2.15` and an HTTP `POST /v1/chat/completions` whose `content` is assembled and run (`[STAGE3_GEN] PASS`). The COM2 bridge is the pure-NASM path and is covered by `host/zero_remote/bridge.py` (OpenAI Python client). HTTPS is linked (BearSSL + the test CA in `net/test_ca_ta.c`) but the handshake in QEMU stalls after the first server flight, so the automated NIC test uses `http://`. Real Wi-Fi hardware was not available in this environment: no association, no WPA, no Broadcom SDIO, no `CSR_HW_REV` on an X395.
+Tested in QEMU without KVM: pure `make` selftest 6/6; PCI ID dump and the `[hw]` lines (the QEMU machine has neither the 9260 nor the RTL8168 nor the SDIO function, so those lines say `not in this PCI scan`); `remote_only` skips the local model; virtio-net DHCP `10.0.2.15`. HTTP and HTTPS `POST /v1/chat/completions` both assemble and run. HTTPS against the TLS 1.2 mock (`https://10.0.2.2:8443/v1`, test CA) reports `[STAGE3_GEN] PASS` and, after a Ring-0 `#PF`, `[STAGE3_REPAIR] PASS`. BearSSL is built with `-DBR_AES_X86NI=0 -DBR_SSE2=0`: the AES-NI/SSE2 implementations execute aligned XMM stores and take `#GP` (vector 13) on this kernel. The integer AES/GHASH path completes the handshake. lwIP DNS resolves hostnames (QEMU resolver `10.0.2.3`). No public root is bundled, so a public HTTPS host still fails certificate checks until its root is added. The COM2 bridge is the pure-NASM path (`host/zero_remote/bridge.py`, OpenAI Python client). Not run on the X395 or the T100TAL: iwm firmware load, scan, WPA, association, SDIO enumeration, RTL8168 packets, `CSR_HW_REV`.
 
 ---
 
@@ -218,13 +224,17 @@ Tested in QEMU without KVM: pure `make` selftest 6/6; PCI ID dump; `remote_only`
 
 フレームバッファは 32 bpp の GOP/VBE なら 1366x768 を含む任意サイズを受け、pitch は `width*4` より広くて構いません。`grub-efi-ia32-bin` 入りの `make iso` は **bootia32.efi** を含め、T100 の 32-bit UEFI から 64-bit カーネルを Multiboot で起動します。X395 は **bootx64.efi** です。PS/2 が無い（ステータスが `0xFF`）ときは 8042 を飛ばし、既存の xHCI HID（`usb2ps2.asm`）でドックの USB キーボードを読みます。
 
-Wi-Fi は PCI ID の表示までです。Intel 9260 / AX200 / AX210 などは名前を付け、MMIO の `CSR_HW_REV` を読むコードはありますが、実機では未実行です。T100 で有力な Broadcom（BCM43340/43341）は SDIO なので PCI の無線クラスには出ません。SDHCI ホストとして印を付けます。Linux の `iwlwifi` は GPL で、かつ `mac80211` 依存が重いため見送り、OpenBSD の `iwx`/`iwm` + `net80211` と `bwfm` + `sdhc`（いずれも ISC）を次の移植元にします。ファームウェアは同梱していません。
+起動時の PCI 走査は `vendor:device`、ネットワークと SDHCI については `rev` と `subsys` を出し、確定した ID がその走査に在ったかを `[hw]` 行で示します。
 
-QEMU で確認済み: 純粋 `make` の selftest、PCI 一覧、`remote_only`、virtio-net の DHCP と HTTP の chat completion からの uasm 実行。HTTPS ハンドシェイクは最初のサーバフライトのあと止まるため、自動テストは HTTP です。実機の関連・WPA・Broadcom SDIO は未試験です。チップ確認:
+- X395（`20NLS0CM00`、Ryzen 5 PRO 3500U、13.9 GB、AVX2/FMA/F16C あり。内蔵モデルは載せられる）: Intel Wireless-AC 9260 は `8086:2526` subsys `8086:0014` rev `29`。OpenBSD では **iwm(4)**（ファームウェア `iwm-9260`）で、iwx(4) ではない。Linux ファームウェアは `iwlwifi-9260-th-b0-jf-b0-*.ucode`。有線は RTL8168 `10ec:8168` subsys `17aa:5126` rev `0e`（OpenBSD re(4)）。
+- T100TAL（Atom Z3735D、32-bit UEFI）: Broadcom BCM43340/2、SDIO `02d0:a94d`。F1 シグネチャ `0x18000000` = `0x1602a94c`（chip `0xa94c` rev 2）。関数 `:1` `:2` が WLAN、`:3` が Bluetooth。ファームウェア `brcmfmac43340-sdio.bin`（clm_blob は不要）。SD ホストは ACPI の `sdhci_acpi` で、PCI のネットワークではない。NVRAM はファイルではなく EFI 変数 `nvram`（GUID `74b00bd9-805a-4d61-b51f-43268123d113`）。属性 4 バイトを除いて取り出す:
 
 ```bash
-lspci -nn | grep -iE 'network|ethernet|wireless'
-ls /sys/bus/sdio/devices/
-dmesg | grep -iE 'iwlwifi|brcm|sdhci'
+EFI=/sys/firmware/efi/efivars/nvram-74b00bd9-805a-4d61-b51f-43268123d113
+dd if="$EFI" bs=1 skip=4 of=brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
 ```
+
+`iwlwifi` は GPL かつ `mac80211` 依存のため見送り。9260 は OpenBSD `iwm(4)` + `net80211`、AX200/AX210 だけが `iwx(4)`、T100TAL は `bwfm(4)` + `sdhc(4)`。いずれも未リンク。`wifi` は関連しない。
+
+QEMU で確認済み: 純粋 `make` の selftest、PCI と `[hw]` 行、`remote_only`、virtio-net の DHCP、HTTP と HTTPS の chat completion からの uasm 実行（`[STAGE3_GEN] PASS` と `#PF` 後の `[STAGE3_REPAIR] PASS`）。BearSSL は AES-NI/SSE2 を切って整数実装だけを使う（有効だと `#GP`）。公開 CA は同梱していない。実機の iwm ロード、スキャン、WPA、SDIO、RTL8168 の送受信は未試験です。
 

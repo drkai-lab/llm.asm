@@ -134,7 +134,7 @@ Full architecture, QEMU nested-SVM + VNC demo, SFT/GRPO training, and KVM verifi
 
 ### 5. Zero-App OS remote backend (`06-zero-app-os/`)
 
-`make` in `06-zero-app-os` stays pure NASM and keeps the on-device MiniCPM5-2B path. `backend=remote` sends generation and the fault `PATCH` loop to any OpenAI-compatible Chat Completions API, either through a COM2 host bridge (`uv` + the OpenAI Python client) or, with `make NET=1`, through lwIP and BearSSL on virtio-net. `remote_only=1` boots with no weights for machines that cannot run the local model. Setup, the T100TAL / X395 notes, and the Wi-Fi identification limits are in **[06-zero-app-os/README.md](06-zero-app-os/README.md)**.
+`make` in `06-zero-app-os` stays pure NASM and keeps the on-device MiniCPM5-2B path. `backend=remote` sends generation and the fault `PATCH` loop to any OpenAI-compatible Chat Completions API, either through a COM2 host bridge (`uv` + the OpenAI Python client) or, with `make NET=1`, through lwIP and BearSSL on virtio-net. `remote_only=1` boots with no weights for machines that cannot run the local model. The X395 (`20NLS0CM00`) is an Intel AC 9260 (`8086:2526`, OpenBSD iwm(4), not iwx) plus an RTL8168 (`10ec:8168`). The T100TAL Wi-Fi is a Broadcom BCM43340/2 on SDIO (`02d0:a94d`), behind ACPI `sdhci_acpi`. Setup and what is not yet linked are in **[06-zero-app-os/README.md](06-zero-app-os/README.md)**.
 
 ---
 
