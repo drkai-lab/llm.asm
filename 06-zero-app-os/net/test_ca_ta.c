@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "bearssl_x509.h"
 /* Test-only CA (host/certs). Not a production trust anchor. */
 
@@ -50,4 +51,4 @@ const br_x509_trust_anchor TAs[1] = {
 	}
 };
 
-#define TAs_NUM   1
+const size_t TAs_NUM = 1;

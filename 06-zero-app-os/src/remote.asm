@@ -101,6 +101,9 @@ zapp_complete:
     mov     rsi, rdx
     mov     edx, ecx
     mov     ecx, r8d
+    ; BearSSL and lwIP are SysV C. The caller must present RSP == 0 (mod 16).
+    mov     rbx, rsp
+    and     rsp, -16
     cmp     byte [rel g_transport], 1
     jne     .do_bridge
     call    net_chat_complete
@@ -108,6 +111,7 @@ zapp_complete:
 .do_bridge:
     call    bridge_complete
 .after_call:
+    mov     rsp, rbx
     mov     r12d, eax
     test    r12d, r12d
     jg      .stream
@@ -1136,4 +1140,4 @@ msg_set_wifi:    db "[remote] transport=net. Wi-Fi association is not implemente
 msg_set_ep:      db "[remote] endpoint=", 0
 msg_set_model:   db "[remote] model set", 10, 0
 msg_set_key:     db "[remote] apikey stored in RAM (not logged)", 10, 0
-msg_wifi_cmd:    db "[wifi] connect <ssid> <pass> is not implemented. Identification only; see the README.", 10, 0
+msg_wifi_cmd:    db "[wifi] no association. X395 is iwm(4) 8086:2526 (not iwx). T100TAL is SDIO BCM43340 02d0:a94d. See the boot [hw] lines.", 10, 0

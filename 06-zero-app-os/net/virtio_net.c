@@ -271,7 +271,7 @@ static err_t if_init(struct netif *n)
     return ERR_OK;
 }
 
-static void pump(void)
+void net_pump(void)
 {
     virtio_poll();
     if (need_ack && g_pcb) {
@@ -344,9 +344,6 @@ int net_ops_init(void)
     netif_set_up(&nif);
     netif_set_link_up(&nif);
     dhcp_start(&nif);
-    ip_addr_t dns;
-    IP_ADDR4(&dns, 10, 0, 2, 3);
-    dns_setserver(0, &dns);
 
     puts("[net] virtio-net mac ");
     for (i = 0; i < 6; i++) {
@@ -357,7 +354,7 @@ int net_ops_init(void)
     puts(" dhcp");
     uint32_t t0 = sys_now();
     while (!dhcp_supplied_address(&nif)) {
-        pump();
+        net_pump();
         if (sys_now() - t0 > 8000) {
             puts(" timeout\n");
             return -1;
@@ -368,6 +365,12 @@ int net_ops_init(void)
     puts(" gw ");
     put_ip(netif_ip4_gw(&nif));
     puts("\n");
+    /* QEMU slirp's resolver. A real DHCP offer that already set DNS is kept. */
+    if (ip_addr_isany_val(*dns_getserver(0))) {
+        ip_addr_t dns;
+        IP_ADDR4(&dns, 10, 0, 2, 3);
+        dns_setserver(0, &dns);
+    }
     return 0;
 }
 
@@ -453,7 +456,7 @@ int net_tcp_open(uint32_t ip_host, uint16_t port)
     }
     uint32_t t0 = sys_now();
     while (conn_state == 0) {
-        pump();
+        net_pump();
         if (sys_now() - t0 > 5000) {
             puts("[net] tcp timeout\n");
             return -1;
@@ -472,7 +475,7 @@ int net_tcp_send(const void *buf, int len)
     while (off < len) {
         u16_t space = tcp_sndbuf(g_pcb);
         if (space < 64) {
-            pump();
+            net_pump();
             if (sys_now() - t0 > 15000)
                 return -1;
             continue;
@@ -484,7 +487,7 @@ int net_tcp_send(const void *buf, int len)
             chunk = 1024;
         err_t e = tcp_write(g_pcb, p + off, (u16_t)chunk, TCP_WRITE_FLAG_COPY);
         if (e == ERR_MEM) {
-            pump();
+            net_pump();
             if (sys_now() - t0 > 15000)
                 return -1;
             continue;
@@ -493,7 +496,7 @@ int net_tcp_send(const void *buf, int len)
             return -1;
         tcp_output(g_pcb);
         off += chunk;
-        pump();
+        net_pump();
     }
     return off;
 }
@@ -505,7 +508,7 @@ int net_tcp_recv(void *buf, int cap, uint32_t timeout_ms)
     while (tcp_rx_len == 0) {
         if (conn_state == 2 || conn_state < 0 || !g_pcb)
             return 0;
-        pump();
+        net_pump();
         if (++spins > 20000 || sys_now() - t0 > timeout_ms)
             return -1;
     }
@@ -526,5 +529,5 @@ void net_tcp_close(void)
     }
     conn_state = 2;
     tcp_rx_len = 0;
-    pump();
+    net_pump();
 }

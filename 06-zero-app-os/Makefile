@@ -14,6 +14,7 @@ LDFLAGS := -m elf_x86_64 -T linker.ld --gc-sections -s -z max-page-size=0x1000 -
 CFLAGS := -std=gnu11 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables \
 	-mno-red-zone -mgeneral-regs-only -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
 	-DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_GETENTROPY=0 -DBR_RDRAND=0 \
+	-DBR_AES_X86NI=0 -DBR_SSE2=0 \
 	-I$(SRC_DIR) -Inet -Inet/port -Inet/compat \
 	-Ithird_party/lwip/src/include \
 	-Ithird_party/bearssl/inc -Ithird_party/bearssl/src

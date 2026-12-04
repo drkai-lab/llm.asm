@@ -13,3 +13,4 @@ int net_tcp_send(const void *buf, int len);
 int net_tcp_recv(void *buf, int cap, uint32_t timeout_ms);
 void net_tcp_close(void);
 int net_has_addr(void);
+void net_pump(void);

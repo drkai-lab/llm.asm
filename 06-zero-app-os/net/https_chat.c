@@ -5,6 +5,10 @@
 #include <string.h>
 #include "bearssl.h"
 #include "net_port.h"
+#include "lwip/err.h"
+#include "lwip/dns.h"
+#include "lwip/ip_addr.h"
+#include "lwip/sys.h"
 
 extern void console_write_cstr(const char *s);
 extern void console_write_dec(unsigned long n);
@@ -14,14 +18,14 @@ extern char g_endpoint[];
 extern char g_model[];
 extern char g_apikey[];
 extern const br_x509_trust_anchor TAs[];
-#define TAs_NUM 1
+extern const size_t TAs_NUM;
 
 #define JSON_CAP (96 * 1024)
 #define RESP_CAP (48 * 1024)
 
 static char json_body[JSON_CAP];
 static char http_resp[RESP_CAP];
-static uint8_t ssl_iobuf[BR_SSL_BUFSIZE_BIDI];
+static uint8_t ssl_iobuf[BR_SSL_BUFSIZE_BIDI] __attribute__((aligned(16)));
 
 static void puts(const char *s) { console_write_cstr(s); }
 
@@ -154,6 +158,53 @@ static int parse_ipv4(const char *s, uint32_t *ip_host)
         return -1;
     p[3] = (unsigned)acc;
     *ip_host = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+    return 0;
+}
+
+static int dns_state;
+static ip_addr_t dns_found;
+
+static void on_dns(const char *name, const ip_addr_t *ip, void *arg)
+{
+    (void)name;
+    (void)arg;
+    if (ip && !ip_addr_isany(ip)) {
+        dns_found = *ip;
+        dns_state = 1;
+    } else {
+        dns_state = -1;
+    }
+}
+
+/* ip_host is the address in host order, first octet in the high byte. */
+static int resolve_host(const char *host, uint32_t *ip_host)
+{
+    if (parse_ipv4(host, ip_host) == 0)
+        return 0;
+    ip_addr_t tmp;
+    dns_state = 0;
+    err_t e = dns_gethostbyname(host, &tmp, on_dns, NULL);
+    if (e == ERR_OK) {
+        *ip_host = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&tmp)));
+        return 0;
+    }
+    if (e != ERR_INPROGRESS) {
+        puts("[net] DNS lookup failed\n");
+        return -1;
+    }
+    uint32_t t0 = sys_now();
+    while (dns_state == 0) {
+        net_pump();
+        if (sys_now() - t0 > 5000) {
+            puts("[net] DNS timeout\n");
+            return -1;
+        }
+    }
+    if (dns_state != 1) {
+        puts("[net] DNS lookup failed\n");
+        return -1;
+    }
+    *ip_host = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&dns_found)));
     return 0;
 }
 
@@ -311,10 +362,8 @@ int net_chat_complete(const char *prompt, char *out, int max_out, int max_tokens
         return -1;
     }
     uint32_t ip = 0;
-    if (parse_ipv4(host, &ip) != 0) {
-        puts("[net] this build dials literal IPv4 endpoints (no DNS name yet)\n");
+    if (resolve_host(host, &ip) != 0)
         return -1;
-    }
 
     char tok[8];
     u32_dec(tok, (unsigned)max_tokens);
