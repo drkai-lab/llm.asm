@@ -210,9 +210,9 @@ Console: `wifi scan`, `wifi connect <ssid> <pass>`, `wifi status`. The passphras
 
 `re(4)` attaches on `10ec:8168`, `10ec:8169`, or `10ec:8139` and uses a second lwIP netif. Wi-Fi becomes the default when its link comes up. The PHY path is a BMSR link poll inside `mii_tick`, not OpenBSD's full MII state machine. QEMU has no 8168, so this driver is compile-and-link only.
 
-`bwfm(4)` and `sdhc`/`sdmmc` are not linked. The OpenBSD SDIO driver (`if_bwfm_sdio.c`, `bwfm.c`, `sdhc.c`, `sdmmc.c`, about 7400 lines) also needs the SCSI layer, `pool`, kernel threads, FDT, and the ACPI AML interpreter. `sdhc_acpi.c` matches HID `80860F14`, which is the Bay Trail SD host, but this kernel has no AML parser. The boot log still prints the BCM43340 IDs. A later port would take the SDHCI MMIO base from Linux (`/proc/iomem` or the ACPI device resources) rather than a PCI BAR.
+`bwfm(4)` and `sdhc`/`sdmmc` are not linked. Those OpenBSD sources still need shims for `pool` and kernel threads, and the SCSI and FDT parts are not needed for SDIO WLAN. HID `80860F14` is what `lai` looks up; `_PS0` and `_PR0` run when that device is present. QEMU has no such device. `sdhci=0x<base>` is the override until a real DSDT supplies the `_CRS` memory range.
 
-GRUB lists four entries: builtin, remote via Wi-Fi (`transport=wifi prefer=wifi`), remote via wired (`transport=net prefer=wired`), and remote_only. `sdhci=0x<base>` records an SDHCI MMIO override (printed at boot; the Broadcom driver is not linked yet).
+GRUB uses Multiboot2 so the kernel receives the ACPI RSDP (tags 14 and 15) and the EFI system table. `qemu -kernel` still uses the Multiboot1 header. managarm `lai` (MIT) builds the namespace from that RSDP. On QEMU it prints `_HID` values such as `PNP0A03` and a `_CRS` I/O range; HID `80860F14` is absent from QEMU's DSDT. `sdhci=0x<base>` remains the MMIO override. `bwfm(4)` is not linked yet.
 
 Ready-to-flash images (firmware paths are environment variables, never committed):
 
@@ -278,7 +278,7 @@ TARGET=x395 FW_9260=/path/iwlwifi-9260-th-b0-jf-b0-46.ucode bash scripts/mkimage
 TARGET=t100tal FW_BCM=/path/brcmfmac43340-sdio.bin NVRAM=/path/nvram.txt bash scripts/mkimage.sh
 ```
 
-`bwfm(4)` と `sdhc`/`sdmmc` は未リンク。OpenBSD の SDIO 一式は SCSI、pool、カーネルスレッド、FDT、ACPI の AML インタプリタに依存する。`sdhc_acpi` の HID は `80860F14` だが、このカーネルに AML はない。iwx も未リンク。RTL8168 の PHY は BMSR のリンクビットを見るだけで、QEMU に 8168 は無いのでパケットは未試験。
+GRUB は Multiboot2 です。`qemu -kernel` は Multiboot1 のままです。`lai`（MIT）が RSDP から名前空間を作り、QEMU では `_HID`（例 `PNP0A03`）と `_CRS` を出します。QEMU の DSDT に `80860F14` はありません。`_PS0` と `_PR0` はそのデバイスがあるときだけ実行します。`bwfm(4)` は未リンクで、残りは `pool` とスレッドのシムです。iwx も未リンク。RTL8168 の PHY は BMSR のリンクビットを見るだけで、QEMU に 8168 は無いのでパケットは未試験。
 
 実機（X395）: USB の ISO を COM1 115200 で見る。`8086:2526` と `[iwm] ... attaching`、`wifi status`、`wifi scan`、`wifi connect SSID パス`（空白なし）。`[net] iwm0 link up, dhcp` のあとリモートプロンプト。公開 HTTPS はテスト CA しか入っていないので、そのサーバのルートを追加するまで失敗する。有線は `[re] ... attaching` と `[net] re0 link up, dhcp`。Wi-Fi がリンクすると既定経路になる。
 

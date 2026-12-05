@@ -46,6 +46,7 @@ extern g_ai_ready
 extern g_patch_mode
 extern console_write_cstr
 extern serial_write_hex64
+extern acpi_bringup
 extern console_putc
 extern timer_ns
 extern g_mb_magic
@@ -981,6 +982,10 @@ remote_boot_init:
     mov     edi, 10
     call    console_putc
 .after_sdhci:
+    mov     rbx, rsp
+    and     rsp, -16
+    call    acpi_bringup
+    mov     rsp, rbx
     cmp     byte [rel g_transport], 1
     jne     .out
     call    net_ops_init

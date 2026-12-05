@@ -72,10 +72,13 @@ OBSD_SRC := $(wildcard third_party/openbsd/net80211/*.c) \
 	third_party/openbsd/dev/ic/re.c \
 	third_party/openbsd/dev/pci/if_re_pci.c \
 	third_party/openbsd/kern/subr_tree.c
+LAI_SRC := $(wildcard third_party/lai/core/*.c) third_party/lai/helpers/resource.c \
+	net/lai_host.c net/acpi_enum.c
+CFLAGS += -Ithird_party/lai/include
 NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c \
 	net/obsd_kern.c net/wpa_kdf.c net/eth_frame.c net/wifi_netif.c net/iwm_glue.c \
 	net/re_glue.c \
-	$(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
+	$(LAI_SRC) $(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
 NET_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(NET_SRC))
 OBJS += $(NET_OBJ)
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)

@@ -10,6 +10,7 @@ global iwm_try_attach
 global re_try_attach
 global wifi_command
 global obsd_poll
+global acpi_bringup
 
 extern console_write_cstr
 
@@ -28,6 +29,7 @@ net_ops_status:
 iwm_try_attach:
 re_try_attach:
 obsd_poll:
+acpi_bringup:
     ret
 
 wifi_command:

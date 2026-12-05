@@ -29,12 +29,12 @@ if [[ -n "$MODEL" && -f "$MODEL" ]]; then
         echo "[mkiso] Bundling model as ${CHUNK_MB} MiB modules: $MODEL"
         split -b "${CHUNK_MB}M" -d -a 3 "$MODEL" "$ISO_ROOT/boot/minicpm5-2b-zeroapp.zappm."
         for part in "$ISO_ROOT"/boot/minicpm5-2b-zeroapp.zappm.[0-9][0-9][0-9]; do
-            MOD_LINE+="    module /boot/$(basename "$part")"$'\n'
+            MOD_LINE+="    module2 /boot/$(basename "$part")"$'\n'
         done
     else
         echo "[mkiso] Bundling model into ISO: $MODEL"
         cp "$MODEL" "$ISO_ROOT/boot/minicpm5-2b-zeroapp.zappm"
-        MOD_LINE="    module /boot/minicpm5-2b-zeroapp.zappm"
+        MOD_LINE="    module2 /boot/minicpm5-2b-zeroapp.zappm"
     fi
 fi
 
@@ -46,7 +46,7 @@ if [[ -n "${FW_MODULES:-}" ]]; then
         bn=$(basename "$f")
         echo "[mkiso] bundling module $bn"
         cp "$f" "$ISO_ROOT/boot/$bn"
-        MOD_LINE+=$'\n'"    module /boot/$bn $bn"
+        MOD_LINE+=$'\n'"    module2 /boot/$bn $bn"
     done
 fi
 
@@ -68,25 +68,25 @@ set gfxmode=1366x768x32,1024x768x32,auto
 set gfxpayload=keep
 
 menuentry "builtin (on-device model)" {
-    multiboot /boot/zero-app-os.elf backend=builtin
+    multiboot2 /boot/zero-app-os.elf backend=builtin
 ${MOD_LINE}
     boot
 }
 
 menuentry "remote via Wi-Fi" {
-    multiboot /boot/zero-app-os.elf backend=remote transport=wifi prefer=wifi
+    multiboot2 /boot/zero-app-os.elf backend=remote transport=wifi prefer=wifi
 ${MOD_LINE}
     boot
 }
 
 menuentry "remote via wired" {
-    multiboot /boot/zero-app-os.elf backend=remote transport=net prefer=wired
+    multiboot2 /boot/zero-app-os.elf backend=remote transport=net prefer=wired
 ${MOD_LINE}
     boot
 }
 
 menuentry "remote_only (no on-device model)" {
-    multiboot /boot/zero-app-os.elf remote_only=1 backend=remote transport=wifi prefer=wifi
+    multiboot2 /boot/zero-app-os.elf remote_only=1 backend=remote transport=wifi prefer=wifi
 ${MOD_LINE}
     boot
 }

@@ -44,6 +44,40 @@ section .multiboot align=4
     dd 0                        ; mode_type: linear graphics (GRUB-EFI answers with the GOP)
     dd 1024, 768, 32            ; width, height, depth
 
+; Multiboot 2 header. GRUB `multiboot2` finds this; `qemu -kernel` keeps using
+; the Multiboot 1 header above. Tags 14 and 15 are the ACPI RSDP copies.
+align 8
+mb2_start:
+    dd 0xE85250D6
+    dd 0
+    dd mb2_end - mb2_start
+    dd -(0xE85250D6 + (mb2_end - mb2_start))
+align 8
+mb2_inforeq:
+    dw 1                        ; information request
+    dw 0
+    dd mb2_inforeq_end - mb2_inforeq
+    dd 1                        ; command line
+    dd 3                        ; modules
+    dd 8                        ; framebuffer
+    dd 11                       ; EFI system table, 32-bit
+    dd 12                       ; EFI system table, 64-bit
+    dd 14                       ; ACPI RSDP, old
+    dd 15                       ; ACPI RSDP, new
+mb2_inforeq_end:
+align 8
+    dw 5                        ; framebuffer request
+    dw 0
+    dd 20
+    dd 1024
+    dd 768
+    dd 32
+align 8
+    dw 0                        ; end tag
+    dw 0
+    dd 8
+mb2_end:
+
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap
 ; ============================================================================
@@ -70,6 +104,10 @@ _start:
     mov     esp, bsp_stack_top
     mov     [g_mb_magic], esi
     mov     [g_mb_info], ebp
+    cmp     esi, 0x36D76289             ; Multiboot2 bootloader magic
+    jne     .mb_done
+    call    mb2_import
+.mb_done:
 
     rdtsc
     mov     [g_boot_tsc], eax
@@ -197,6 +235,131 @@ _start:
     ; Load 64-bit GDT and far jump to 64-bit Long Mode
     lgdt    [gdt64_ptr]
     jmp     SEL_KCODE:long_mode_start
+
+; Walk a Multiboot2 information structure and publish a Multiboot1 view
+; (command line, modules, framebuffer) plus the ACPI RSDP and EFI system table.
+; The RSDP tag contains a copy of the structure; its RSDT/XSDT fields still
+; point at the firmware tables.
+mb2_import:
+    push    ebx
+    push    esi
+    push    edi
+    mov     esi, [g_mb_info]
+    test    esi, esi
+    jz      .out
+    mov     eax, [esi]
+    cmp     eax, 16
+    jb      .out
+    mov     edi, esi
+    add     edi, eax
+    add     esi, 8
+.tag:
+    cmp     esi, edi
+    jae     .publish
+    mov     eax, [esi]
+    mov     ecx, [esi + 4]
+    cmp     ecx, 8
+    jb      .publish
+    test    eax, eax
+    jz      .publish
+    cmp     eax, 1
+    je      .cmdline
+    cmp     eax, 3
+    je      .module
+    cmp     eax, 8
+    je      .fb
+    cmp     eax, 11
+    je      .efi32
+    cmp     eax, 12
+    je      .efi64
+    cmp     eax, 14
+    je      .acpi_old
+    cmp     eax, 15
+    je      .acpi_new
+    jmp     .next
+.cmdline:
+    lea     eax, [esi + 8]
+    mov     [mb1_synth + 16], eax
+    or      dword [mb1_flags], 4
+    jmp     .next
+.module:
+    mov     eax, [mb1_mods_n]
+    cmp     eax, 16
+    jae     .next
+    mov     ebx, eax
+    shl     ebx, 4
+    lea     ebx, [mb1_mods + ebx]
+    mov     eax, [esi + 8]
+    mov     [ebx], eax
+    mov     eax, [esi + 12]
+    mov     [ebx + 4], eax
+    lea     eax, [esi + 16]
+    mov     [ebx + 8], eax
+    mov     dword [ebx + 12], 0
+    inc     dword [mb1_mods_n]
+    or      dword [mb1_flags], 8
+    jmp     .next
+.fb:
+    mov     eax, [esi + 8]
+    mov     [mb1_synth + 88], eax
+    mov     eax, [esi + 12]
+    mov     [mb1_synth + 92], eax
+    mov     eax, [esi + 16]
+    mov     [mb1_synth + 96], eax
+    mov     eax, [esi + 20]
+    mov     [mb1_synth + 100], eax
+    mov     eax, [esi + 24]
+    mov     [mb1_synth + 104], eax
+    mov     al, [esi + 28]
+    mov     [mb1_synth + 108], al
+    mov     al, [esi + 29]
+    mov     [mb1_synth + 109], al
+    or      dword [mb1_flags], (1 << 12)
+    jmp     .next
+.efi32:
+    mov     eax, [esi + 8]
+    mov     [g_efi_systab], eax
+    mov     dword [g_efi_systab + 4], 0
+    jmp     .next
+.efi64:
+    mov     eax, [esi + 8]
+    mov     edx, [esi + 12]
+    mov     [g_efi_systab], eax
+    mov     [g_efi_systab + 4], edx
+    jmp     .next
+.acpi_old:
+    cmp     dword [g_acpi_rsdp], 0
+    jne     .next
+    cmp     dword [g_acpi_rsdp + 4], 0
+    jne     .next
+    lea     eax, [esi + 8]
+    mov     [g_acpi_rsdp], eax
+    mov     dword [g_acpi_rsdp + 4], 0
+    jmp     .next
+.acpi_new:
+    lea     eax, [esi + 8]
+    mov     [g_acpi_rsdp], eax
+    mov     dword [g_acpi_rsdp + 4], 0
+    jmp     .next
+.next:
+    mov     eax, [esi + 4]
+    add     esi, eax
+    add     esi, 7
+    and     esi, ~7
+    jmp     .tag
+.publish:
+    mov     eax, [mb1_flags]
+    mov     [mb1_synth], eax
+    mov     eax, [mb1_mods_n]
+    mov     [mb1_synth + 20], eax
+    mov     dword [mb1_synth + 24], mb1_mods
+    mov     dword [g_mb_magic], 0x2BADB002
+    mov     dword [g_mb_info], mb1_synth
+.out:
+    pop     edi
+    pop     esi
+    pop     ebx
+    ret
 
 ; ============================================================================
 ; 64-bit Long Mode Entry
@@ -489,3 +652,11 @@ alignb 8
 g_boot_tsc:         resq 1
 g_mb_magic:         resd 1
 g_mb_info:          resd 1
+global g_acpi_rsdp
+global g_efi_systab
+g_acpi_rsdp:        resq 1
+g_efi_systab:       resq 1
+mb1_flags:          resd 1
+mb1_mods_n:         resd 1
+mb1_synth:          resb 128
+mb1_mods:           resb 16 * 16
