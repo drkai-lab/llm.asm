@@ -239,6 +239,20 @@ static void t100_sdio(void)
     if (!sdhb)
         return;
     printf("[acpi] T100TAL SDIO host \\_SB.SDHB\n");
+    {
+        lai_nsnode_t *hid_node = lai_ns_get_child(sdhb, "_HID");
+        lai_variable_t hv = LAI_VAR_INITIALIZER;
+        char hid[16];
+        hid[0] = 0;
+        if (hid_node && lai_eval(&hv, hid_node, NULL) == LAI_ERROR_NONE)
+            hid_text(&hv, hid, (int)sizeof hid);
+        lai_var_finalize(&hv);
+        if (strcmp(hid, "INT33BB") != 0) {
+            printf("[safety] SDHB _HID is not INT33BB (%s); SDHCI not attached\n",
+                   hid[0] ? hid : "-");
+            return;
+        }
+    }
     capture_sdio = 1;
     print_crs(sdhb);
     capture_sdio = 0;
@@ -348,30 +362,14 @@ void acpi_bringup(void)
                    (unsigned)sta);
         } else
             printf("[acpi] %s _HID %s\n", path[0] ? path : "?", hid[0] ? hid : "-");
-        if (strcmp(hid, "PNP0A03") == 0 || is_sdhci(hid))
+        if (strcmp(hid, "PNP0A03") == 0)
             print_crs(node);
         if (is_sdhci(hid)) {
-            lai_nsnode_t *ps0 = lai_ns_get_child(node, "_PS0");
-            lai_nsnode_t *pr0 = lai_ns_get_child(node, "_PR0");
+            /* SDHA (eMMC) and SDHC (SD slot) share this HID. Do not run
+             * _PS0 or _PR0: that writes their PUNIT power registers. */
             saw_sdhci = 1;
-            printf("[acpi] 80860F14 _PS0 %s _PR0 %s\n", ps0 ? "yes" : "no", pr0 ? "yes" : "no");
-            if (ps0) {
-                lai_state_t st;
-                lai_init_state(&st);
-                if (lai_eval(NULL, ps0, &st) != LAI_ERROR_NONE)
-                    printf("[acpi] _PS0 eval failed\n");
-                lai_finalize_state(&st);
-            }
-            if (pr0) {
-                lai_state_t st;
-                lai_variable_t pkg = LAI_VAR_INITIALIZER;
-                lai_init_state(&st);
-                if (lai_eval(&pkg, pr0, &st) == LAI_ERROR_NONE && pkg.type == LAI_PACKAGE &&
-                    pkg.pkg_ptr)
-                    printf("[acpi] _PR0 package entries %u\n", (unsigned)pkg.pkg_ptr->size);
-                lai_var_finalize(&pkg);
-                lai_finalize_state(&st);
-            }
+            printf("[safety] %s HID 80860F14 is storage; _PS0 not run\n",
+                   path[0] ? path : "?");
         }
         printed++;
     }

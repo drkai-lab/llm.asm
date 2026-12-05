@@ -77,7 +77,6 @@ OBSD_SRC := $(wildcard third_party/openbsd/net80211/*.c) \
 	third_party/openbsd/dev/sdmmc/sdmmc.c \
 	third_party/openbsd/dev/sdmmc/sdmmc_io.c \
 	third_party/openbsd/dev/sdmmc/sdmmc_cis.c \
-	third_party/openbsd/dev/sdmmc/sdmmc_mem.c \
 	third_party/openbsd/kern/subr_tree.c
 LAI_SRC := $(wildcard third_party/lai/core/*.c) third_party/lai/helpers/resource.c \
 	net/lai_host.c net/acpi_enum.c
@@ -101,6 +100,7 @@ CMDLINE ?=
 .PHONY: all iso iso-full check run vnc test net clean wpa-test
 
 all: $(ELF)
+	bash scripts/safety_check.sh $(BUILD) $(OBJS)
 
 $(BUILD):
 	mkdir -p $(BUILD)

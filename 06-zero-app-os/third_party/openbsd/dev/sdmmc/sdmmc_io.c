@@ -77,8 +77,9 @@ sdmmc_io_enable(struct sdmmc_softc *sc)
 
 	rw_assert_wrlock(&sc->sc_lock);
 
-	/* Set host mode to SD "combo" card. */
-	SET(sc->sc_flags, SMF_SD_MODE|SMF_IO_MODE|SMF_MEM_MODE);
+	/* SDIO only. Memory cards (eMMC, SD) are not enabled on this host. */
+	SET(sc->sc_flags, SMF_SD_MODE|SMF_IO_MODE);
+	CLR(sc->sc_flags, SMF_MEM_MODE);
 
 	/* Reset I/O functions. */
 	sdmmc_io_reset(sc);
@@ -95,12 +96,10 @@ sdmmc_io_enable(struct sdmmc_softc *sc)
 		return 0;
 	}
 
-	/* Parse the additional bits in the I/O OCR value. */
-	if (!ISSET(card_ocr, SD_IO_OCR_MEM_PRESENT)) {
-		/* SDIO card without memory (not a "combo card"). */
-		DPRINTF(("%s: no memory present\n", DEVNAME(sc)));
-		CLR(sc->sc_flags, SMF_MEM_MODE);
-	}
+	/* A combo card's memory function is not driven. */
+	if (ISSET(card_ocr, SD_IO_OCR_MEM_PRESENT))
+		printf("%s: memory function present, not attached\n", DEVNAME(sc));
+	CLR(sc->sc_flags, SMF_MEM_MODE);
 	sc->sc_function_count = SD_IO_OCR_NUM_FUNCTIONS(card_ocr);
 	if (sc->sc_function_count == 0) {
 		/* Useless SDIO card without any I/O functions. */

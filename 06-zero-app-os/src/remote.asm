@@ -940,6 +940,8 @@ cstr_prefix_tok:
 
 remote_boot_init:
     push    rbx
+    lea     rdi, [rel msg_safety]
+    call    console_write_cstr
     lea     rdi, [rel msg_status]
     call    console_write_cstr
     cmp     byte [rel g_backend], 0
@@ -1230,6 +1232,7 @@ msg_bridge_send: db "[remote] bridge request", 10, 0
 msg_bridge_got:  db "[remote] bridge response ok", 10, 0
 msg_bridge_io:   db "[remote] bridge I/O failed", 10, 0
 msg_zerr:        db "[remote] bridge error: ", 0
+msg_safety:      db "[safety] read-only boot: no storage drivers, no EFI var writes", 10, 0
 msg_status:      db "[remote] backend=", 0
 msg_tr:          db " transport=", 0
 msg_model:       db " model=", 0

@@ -42,6 +42,22 @@ void kthread_exit(int code)
 
 void sdmmc_scsi_attach(struct sdmmc_softc *sc) { (void)sc; }
 void sdmmc_scsi_detach(struct sdmmc_softc *sc) { (void)sc; }
+
+/* sdmmc_mem.c is not linked. These refuse memory-card init if a caller
+ * still has SMF_MEM_MODE set. */
+int sdmmc_mem_enable(struct sdmmc_softc *sc)
+{
+    CLR(sc->sc_flags, SMF_MEM_MODE);
+    printf("[safety] sdmmc memory card refused\n");
+    return 0;
+}
+void sdmmc_mem_scan(struct sdmmc_softc *sc) { (void)sc; }
+int sdmmc_mem_init(struct sdmmc_softc *sc, struct sdmmc_function *sf)
+{
+    (void)sc;
+    (void)sf;
+    return 0;
+}
 void config_pending_incr(void) {}
 void config_pending_decr(void) {}
 int config_activate_children(struct device *d, int act)

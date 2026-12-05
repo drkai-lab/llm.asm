@@ -210,6 +210,8 @@ Console: `wifi scan`, `wifi connect <ssid> <pass>`, `wifi status`. The passphras
 
 `re(4)` attaches on `10ec:8168`, `10ec:8169`, or `10ec:8139` and uses a second lwIP netif. Wi-Fi becomes the default when its link comes up. The PHY path is a BMSR link poll inside `mii_tick`, not OpenBSD's full MII state machine. QEMU has no 8168, so this driver is compile-and-link only.
 
+Every boot prints `[safety] read-only boot: no storage drivers, no EFI var writes`. There is no NVMe, AHCI, USB mass-storage, or EFI `SetVariable` path. `sdmmc_mem.c` is not linked, so the SD memory-card read and write functions are absent. `sdhc` attaches only when `\_SB.SDHB` has `_HID` `INT33BB`. HID `80860F14` (eMMC `SDHA` and the SD slot `SDHC`) is printed and its `_PS0` is not run. GRUB's config does not call `save_env`.
+
 `bwfm(4)` SDIO, `sdhc`, and the `sdmmc` core are linked in the `NET=1` kernel. SCSI and FDT are not. The task thread and `kthread` calls are cooperative: discovery runs inline, and the APIC poll drives `sdhc_intr`. When `lai` finds `\_SB.SDHB` (`INT33BB`), the kernel runs `GPO2._REG`, `SDHB._PS0`, and `BRCM._PS0`, then `sdhc_host_found` on the `_CRS` window. On the T100TAL that window is `0x90905000` length `0x1000`, IRQ 46 (Linux `mmc0`, Broadcom functions `mmc0:0001:1` and `:2`). The OOB IRQ 73 is optional; command completion is polled. `sdhci=0x90905000` is the override when `_CRS` returns a zero base. QEMU's DSDT has no `INT33BB`, so this path does not run there. Firmware `brcmfmac43340-sdio.bin` and an NVRAM text whose module name contains `43340` and `.txt` are read from Multiboot modules. `wifi scan`, `wifi connect`, and `wifi status` use that interface once it attaches, through the same lwIP netif as iwm.
 
 GRUB uses Multiboot2 so the kernel receives the ACPI RSDP (tags 14 and 15) and the EFI system table. `qemu -kernel` still uses the Multiboot1 header. managarm `lai` (MIT) builds the namespace from that RSDP. On QEMU it prints `_HID` values such as `PNP0A03` and a `_CRS` I/O range.
@@ -277,6 +279,8 @@ dd if="$EFI" bs=1 skip=4 of=brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
 TARGET=x395 FW_9260=/path/iwlwifi-9260-th-b0-jf-b0-46.ucode bash scripts/mkimage.sh
 TARGET=t100tal FW_BCM=/path/brcmfmac43340-sdio.bin NVRAM=/path/nvram.txt bash scripts/mkimage.sh
 ```
+
+起動のたびに `[safety] read-only boot: no storage drivers, no EFI var writes` を出します。NVMe、AHCI、USB マスストレージ、EFI の SetVariable はありません。`sdmmc_mem.c` はリンクせず、SDHCI は `_HID` が `INT33BB` の `\_SB.SDHB` にだけ接続します。`80860F14`（eMMC と SD カード）の `_PS0` は実行しません。GRUB は `save_env` を呼びません。
 
 GRUB は Multiboot2 です。`qemu -kernel` は Multiboot1 のままです。`lai`（MIT）が RSDP から名前空間を作り、QEMU では `_HID`（例 `PNP0A03`）と `_CRS` を出します。T100TAL の WLAN SDIO ホストは `\_SB.SDHB`（`INT33BB`）で、実機の MMIO は `0x90905000` 長さ `0x1000`、IRQ 46 です。`NET=1` は `bwfm(4)` と `sdhc`/`sdmmc` をリンクし、`INT33BB` が見つかったときだけ接続します。`sdhci=0x90905000` は `_CRS` のベースが 0 のときの上書きです。OOB IRQ 73 は使わず、SDHCI の完了はポーリングです。ファームウェア `brcmfmac43340-sdio.bin` と `43340` を含む NVRAM テキストは Multiboot モジュールから読みます。QEMU の DSDT に `INT33BB` は無いので、この経路はそこでは動きません。電波上の接続は未試験です。iwx も未リンク。RTL8168 の PHY は BMSR のリンクビットを見るだけで、QEMU に 8168 は無いのでパケットは未試験。
 

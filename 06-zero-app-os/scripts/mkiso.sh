@@ -56,6 +56,7 @@ terminal_input console serial
 terminal_output console serial
 set timeout=${GRUB_TIMEOUT:-10}
 set default=${GRUB_DEFAULT:-0}
+# Do not save_env or write grubenv. The USB image is boot-only.
 
 # Graphics for the kernel: on UEFI the GOP framebuffer (the Bochs VGA card does not exist
 # on real hardware); on BIOS GRUB sets the VBE mode the Multiboot header asks for.
