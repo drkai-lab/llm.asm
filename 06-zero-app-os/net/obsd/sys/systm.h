@@ -27,4 +27,6 @@ void splassert(int);
 int splnet(void);
 void splx(int);
 #define KASSERT(e) do { if (!(e)) panic("assert"); } while (0)
+extern const char *hw_vendor;
+extern const char *hw_prod;
 #endif

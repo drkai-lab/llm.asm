@@ -24,9 +24,11 @@
 #define IFF_LINK1 0x2000
 #define IFF_LINK2 0x4000
 #define IFCAP_CSUM_IPv4 0
+struct ifnet;
 struct ifqueue {
     struct mbuf *ifq_head;
     struct mbuf *ifq_tail;
+    struct ifnet *ifq_if;
     int ifq_len;
     int ifq_maxlen;
     int ifq_oactive;
@@ -35,25 +37,46 @@ struct ifqueue {
 #define ifq_set_oactive(q) do { (q)->ifq_oactive = 1; } while (0)
 #define ifq_clr_oactive(q) do { (q)->ifq_oactive = 0; } while (0)
 struct mbuf *ifq_dequeue(struct ifqueue *);
+struct ifnet;
+struct ifiqueue {
+    struct ifnet *ifiq_if;
+};
 struct ifnet {
     char if_xname[IFNAMSIZ];
     void *if_softc;
     uint32_t if_flags;
+    uint32_t if_xflags;
     int if_link_state;
     int if_mtu;
+    int if_hardmtu;
     int if_hdrlen;
     int if_timer;
     int if_capabilities;
     uint64_t if_baudrate;
-    uint64_t if_ipackets, if_ierrors, if_opackets, if_oerrors, if_ibytes, if_obytes, if_imcasts;
+    uint64_t if_ipackets, if_ierrors, if_opackets, if_oerrors, if_ibytes, if_obytes, if_imcasts, if_collisions;
     int if_priority;
     struct ifqueue if_snd;
     void *if_bpf;
     int (*if_output)(struct ifnet *, struct mbuf *, struct sockaddr *, void *);
     void (*if_start)(struct ifnet *);
+    void (*if_qstart)(struct ifnet *);
     int (*if_ioctl)(struct ifnet *, unsigned long, caddr_t);
     void (*if_watchdog)(struct ifnet *);
+    int if_wol;
+    struct ifiqueue if_rcv;
 };
+struct if_rxring {
+    unsigned rxr_limit;
+    unsigned rxr_inuse;
+};
+struct if_rxrinfo { int dummy; };
+#define IFXF_MPSAFE 0x1
+#define IFXF_MBUF_64BIT 0x2
+#define IFCAP_CSUM_TCPv4 0x2
+#define IFCAP_CSUM_UDPv4 0x4
+#define IFCAP_VLAN_HWTAGGING 0x8
+#define IFCAP_WOL 0x10
+#define SIOCGIFRXR 0xc0206981u
 struct ifmediareq;
 void if_attach(struct ifnet *);
 int if_setlladdr(struct ifnet *, const uint8_t *);

@@ -30,6 +30,7 @@ extern g_fb_height
 extern g_apic_base
 extern g_esc_pressed
 extern ps2_poll_all
+extern obsd_poll
 extern serial_write_cstr
 extern serial_write_hex64
 extern serial_putc
@@ -618,6 +619,10 @@ isr_apic_timer:
     mov     rbp, rsp
     and     rsp, -16
     call    ps2_poll_all
+    test    qword [rel g_sandbox_ticks_ms], 15
+    jnz     .skip_netpoll
+    call    obsd_poll
+.skip_netpoll:
     mov     rsp, rbp
 
     ; Send Local APIC EOI BEFORE potential unwind!

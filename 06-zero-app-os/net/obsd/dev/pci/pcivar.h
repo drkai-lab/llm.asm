@@ -12,6 +12,7 @@ struct pci_attach_args {
     bus_dma_tag_t pa_dmat;
     pcireg_t pa_id;
     int pa_bus, pa_device, pa_function;
+    pcireg_t pa_class;
     uint8_t pa_busnum;
 };
 struct pci_matchid { uint16_t pm_vid; uint16_t pm_pid; };

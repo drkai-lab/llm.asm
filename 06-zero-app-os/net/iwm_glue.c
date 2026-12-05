@@ -29,6 +29,7 @@
 
 extern void iwm_attach(struct device *, struct device *, void *);
 extern void obsd_poll(void);
+void wifi_netif_bind(struct ifnet *);
 extern int printf(const char *, ...);
 void wpa_pbkdf2_sha1(const uint8_t *, size_t, const uint8_t *, size_t,
                      unsigned, uint8_t *, size_t);
@@ -36,15 +37,7 @@ void wpa_pbkdf2_sha1(const uint8_t *, size_t, const uint8_t *, size_t,
 static struct iwm_softc iwm_sc;
 static int iwm_found;
 
-static uint32_t cfg_read(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off)
-{
-    uint32_t addr = 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) |
-                    ((uint32_t)fn << 8) | (off & 0xfcu);
-    __asm__ volatile("outl %0, %1" :: "a"(addr), "Nd"((uint16_t)0xCF8));
-    uint32_t v;
-    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC));
-    return v;
-}
+extern uint32_t pci_cfg_read(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t off);
 
 void iwm_try_attach(void)
 {
@@ -52,13 +45,13 @@ void iwm_try_attach(void)
         return;
     for (uint8_t bus = 0; bus < 8 && !iwm_found; bus++) {
         for (uint8_t dev = 0; dev < 32 && !iwm_found; dev++) {
-            uint32_t id0 = cfg_read(bus, dev, 0, 0);
+            uint32_t id0 = pci_cfg_read(bus, dev, 0, 0);
             if ((id0 & 0xffff) == 0xffff)
                 continue;
-            uint8_t hdr = (uint8_t)(cfg_read(bus, dev, 0, 0x0c) >> 16);
+            uint8_t hdr = (uint8_t)(pci_cfg_read(bus, dev, 0, 0x0c) >> 16);
             int nf = (hdr & 0x80) ? 8 : 1;
             for (uint8_t fn = 0; fn < nf; fn++) {
-                uint32_t id = cfg_read(bus, dev, fn, 0);
+                uint32_t id = pci_cfg_read(bus, dev, fn, 0);
                 if ((id & 0xffff) != PCI_VENDOR_INTEL)
                     continue;
                 if ((id >> 16) != PCI_PRODUCT_INTEL_WL_9260_1)
@@ -74,6 +67,7 @@ void iwm_try_attach(void)
                 pa.pa_function = fn;
                 printf("[iwm] 8086:2526 at %u:%u.%u, attaching OpenBSD iwm(4)\n", bus, dev, fn);
                 iwm_attach(NULL, &iwm_sc.sc_dev, &pa);
+                wifi_netif_bind(&iwm_sc.sc_ic.ic_if);
                 iwm_found = 1;
                 break;
             }

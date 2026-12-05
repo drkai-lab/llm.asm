@@ -271,8 +271,14 @@ static err_t if_init(struct netif *n)
     return ERR_OK;
 }
 
+void net_lwip_once(void);
+void obsd_poll(void);
+int wifi_netif_bound(void);
+int wifi_wait_dhcp(void);
+
 void net_pump(void)
 {
+    obsd_poll();
     virtio_poll();
     if (need_ack && g_pcb) {
         need_ack = 0;
@@ -283,6 +289,9 @@ void net_pump(void)
 
 int net_has_addr(void)
 {
+    struct netif *n = netif_default;
+    if (n && dhcp_supplied_address(n))
+        return 1;
     return nic_up && dhcp_supplied_address(&nif);
 }
 
@@ -293,7 +302,9 @@ int net_ops_init(void)
     uint8_t bus, dev, fn;
     uint16_t bar;
     if (!find_legacy_net(&bus, &dev, &fn, &bar)) {
-        puts("[net] no legacy virtio-net (1af4:1000). QEMU: -device virtio-net-pci,disable-modern=on\n");
+        if (wifi_netif_bound())
+            return wifi_wait_dhcp();
+        puts("[net] no legacy virtio-net and wifi has no netif yet\n");
         return -1;
     }
     io_base = bar;
@@ -336,7 +347,7 @@ int net_ops_init(void)
     outb(io_base + 18, 1 | 2 | 8 | 4); /* DRIVER_OK */
     nic_up = 1;
 
-    lwip_init();
+    net_lwip_once();
     ip4_addr_t zero;
     IP4_ADDR(&zero, 0, 0, 0, 0);
     netif_add(&nif, &zero, &zero, &zero, NULL, if_init, ethernet_input);
@@ -436,6 +447,8 @@ static void on_err(void *arg, err_t err)
 
 int net_tcp_open(uint32_t ip_host, uint16_t port)
 {
+    if (!net_has_addr() && wifi_netif_bound())
+        wifi_wait_dhcp();
     if (g_pcb)
         net_tcp_close();
     tcp_rx_len = 0;

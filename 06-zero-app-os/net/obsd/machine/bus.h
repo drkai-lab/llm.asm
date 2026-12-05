@@ -23,6 +23,8 @@ typedef struct bus_dmamap *bus_dmamap_t;
 #define BUS_DMA_READ 8
 #define BUS_DMA_WRITE 16
 #define BUS_DMA_COHERENT 32
+#define BUS_DMA_64BIT 64
+#define BUS_DMA_ZERO 128
 #define BUS_SPACE_BARRIER_READ 1
 #define BUS_SPACE_BARRIER_WRITE 2
 #define BUS_SPACE_MAP_LINEAR 0
@@ -37,6 +39,12 @@ static inline void bus_space_write_1(bus_space_tag_t t, bus_space_handle_t h, bu
 }
 static inline uint8_t bus_space_read_1(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o) {
     (void)t; return *(volatile uint8_t *)(h + o);
+}
+static inline void bus_space_write_2(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, uint16_t v) {
+    (void)t; *(volatile uint16_t *)(h + o) = v;
+}
+static inline uint16_t bus_space_read_2(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o) {
+    (void)t; return *(volatile uint16_t *)(h + o);
 }
 static inline void bus_space_barrier(bus_space_tag_t t, bus_space_handle_t h, bus_size_t o, bus_size_t l, int f) {
     (void)t; (void)h; (void)o; (void)l; (void)f; __asm__ volatile("mfence" ::: "memory");

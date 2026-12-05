@@ -28,6 +28,10 @@ struct ifnet;
 #define IFM_IEEE80211_11AC 0x500
 #define IFM_MODE(x) ((x) & 0xff00)
 #define IFM_SUBTYPE(x) ((x) & 0xff)
+#define IFM_IMASK 0x1f
+#define IFM_10_T 0x02
+#define IFM_100_TX 0x03
+#define IFM_1000_T 0x06
 struct ifmedia_entry { int ifm_media; int ifm_data; struct ifmedia_entry *ifm_next; };
 struct ifmediareq { int ifm_current; int ifm_mask; int ifm_status; int ifm_active; int ifm_count; int *ifm_ulist; };
 typedef int (*ifm_change_cb_t)(struct ifnet *);

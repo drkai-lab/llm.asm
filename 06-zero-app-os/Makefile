@@ -69,9 +69,12 @@ BEAR_SRC := $(shell find third_party/bearssl/src -name '*.c')
 OBSD_SRC := $(wildcard third_party/openbsd/net80211/*.c) \
 	$(wildcard third_party/openbsd/crypto/*.c) \
 	third_party/openbsd/dev/pci/if_iwm.c \
+	third_party/openbsd/dev/ic/re.c \
+	third_party/openbsd/dev/pci/if_re_pci.c \
 	third_party/openbsd/kern/subr_tree.c
 NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c \
-	net/obsd_kern.c net/wpa_kdf.c net/iwm_glue.c \
+	net/obsd_kern.c net/wpa_kdf.c net/eth_frame.c net/wifi_netif.c net/iwm_glue.c \
+	net/re_glue.c \
 	$(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
 NET_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(NET_SRC))
 OBJS += $(NET_OBJ)
@@ -86,15 +89,6 @@ VNC     ?= :1
 CMDLINE ?=
 
 .PHONY: all iso iso-full check run vnc test net clean wpa-test
-
-wpa-test: $(BUILD)/net/wpa_kdf.o
-	gcc -std=gnu11 -no-pie -Ithird_party/openbsd net/wpa_vec_test.c $(BUILD)/net/wpa_kdf.o \
-		$(BUILD)/third_party/openbsd/crypto/hmac.o $(BUILD)/third_party/openbsd/crypto/sha1.o \
-		$(BUILD)/third_party/openbsd/crypto/md5.o $(BUILD)/third_party/openbsd/crypto/sha2.o \
-		$(BUILD)/third_party/openbsd/crypto/aes.o $(BUILD)/third_party/openbsd/crypto/cmac.o \
-		-o $(BUILD)/wpa_vec_test
-	$(BUILD)/wpa_vec_test
-	gcc -std=gnu11 net/fw_parse_test.c -o $(BUILD)/fw_parse_test
 
 all: $(ELF)
 
@@ -116,6 +110,12 @@ $(BUILD)/net/obsd_kern.o: net/obsd_kern.c | $(BUILD)
 $(BUILD)/net/wpa_kdf.o: net/wpa_kdf.c | $(BUILD)
 	$(CC) $(OBSD_CFLAGS) -c $< -o $@
 $(BUILD)/net/iwm_glue.o: net/iwm_glue.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/eth_frame.o: net/eth_frame.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/wifi_netif.o: net/wifi_netif.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/re_glue.o: net/re_glue.c | $(BUILD)
 	$(CC) $(OBSD_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c | $(BUILD)
@@ -162,6 +162,20 @@ vnc: $(ELF)
 
 test: $(ELF)
 	python3 scripts/verify_qemu.py --kernel $(ELF)
+
+wpa-test: $(BUILD)/net/wpa_kdf.o $(BUILD)/net/eth_frame.o $(BUILD)/net/obsd_kern.o
+	gcc -std=gnu11 -no-pie -Ithird_party/openbsd net/wpa_vec_test.c $(BUILD)/net/wpa_kdf.o \
+		$(BUILD)/third_party/openbsd/crypto/hmac.o $(BUILD)/third_party/openbsd/crypto/sha1.o \
+		$(BUILD)/third_party/openbsd/crypto/md5.o $(BUILD)/third_party/openbsd/crypto/sha2.o \
+		$(BUILD)/third_party/openbsd/crypto/aes.o $(BUILD)/third_party/openbsd/crypto/cmac.o \
+		-o $(BUILD)/wpa_vec_test
+	$(BUILD)/wpa_vec_test
+	gcc -std=gnu11 net/fw_parse_test.c -o $(BUILD)/fw_parse_test
+	gcc -std=gnu11 -no-pie -D_KERNEL -include sys/cdefs.h -Inet/obsd -Ithird_party/openbsd \
+		net/eth_loop_test.c net/host_kern_stubs.c $(BUILD)/net/eth_frame.o $(BUILD)/net/obsd_kern.o \
+		-o $(BUILD)/eth_loop_test
+	$(BUILD)/eth_loop_test
+	gcc -std=gnu11 net/nvram_check.c -o $(BUILD)/nvram_check
 
 clean:
 	rm -rf $(BUILD)

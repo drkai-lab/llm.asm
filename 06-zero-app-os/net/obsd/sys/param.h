@@ -34,6 +34,7 @@
 #define PZERO 22
 #define PCATCH 0x100
 #define IPL_NET 6
+#define IPL_MPSAFE 0x100
 #ifndef NULL
 #define NULL ((void *)0)
 #endif

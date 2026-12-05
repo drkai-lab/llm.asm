@@ -16,6 +16,7 @@
 #include "net/if.h"
 #include "net/if_arp.h"
 #include "net/if_media.h"
+#include "dev/mii/miivar.h"
 
 extern void console_write_cstr(const char *s);
 extern uint64_t timer_ns(void);
@@ -25,6 +26,8 @@ extern uint32_t g_mb_info;
 static char *fw_strstr(const char *h, const char *n);
 
 int cold = 0;
+const char *hw_vendor;
+const char *hw_prod;
 void *curproc = 0;
 struct taskq *systq;
 const uint8_t etherbroadcastaddr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
@@ -518,6 +521,40 @@ int ifq_enqueue(struct ifqueue *q, struct mbuf *m)
     q->ifq_len++;
     return 0;
 }
+void ifq_init_maxlen(struct ifqueue *q, int maxlen)
+{
+    q->ifq_maxlen = maxlen;
+}
+void ifq_purge(struct ifqueue *q)
+{
+    struct mbuf *m;
+    while ((m = ifq_dequeue(q)))
+        m_freem(m);
+}
+void ifq_barrier(struct ifqueue *q) { (void)q; }
+void KERNEL_LOCK(void) {}
+void KERNEL_UNLOCK(void) {}
+void intr_barrier(void *ih) { (void)ih; }
+void if_detach(struct ifnet *ifp) { (void)ifp; }
+struct mbuf *m_getptr(struct mbuf *m, int loc, int *off)
+{
+    while (m && loc >= m->m_len) {
+        loc -= m->m_len;
+        m = m->m_next;
+    }
+    if (off)
+        *off = m ? loc : 0;
+    return m;
+}
+uint16_t in_cksum(struct mbuf *m, int len)
+{
+    /* Used only for the jumbo checksum-offload fallback. Hardware
+     * offload covers the normal path. */
+    (void)m;
+    (void)len;
+    return 0;
+}
+void in_delayed_cksum(struct mbuf *m) { (void)m; }
 
 /* ---- timeouts and tasks ---- */
 static struct timeout *to_head;
@@ -622,22 +659,42 @@ static void run_tasks(void)
 }
 
 /* ---- interrupt poll / sleep ---- */
-static int (*irq_fn)(void *);
-static void *irq_arg;
+#define NIRQ 4
+static struct {
+    int (*fn)(void *);
+    void *arg;
+} irqs[NIRQ];
+static int nirq;
 static const void *sleep_id;
 static int sleep_woke;
 
 void obsd_set_irq(int (*fn)(void *), void *arg)
 {
-    irq_fn = fn;
-    irq_arg = arg;
+    int i;
+    if (!fn)
+        return;
+    for (i = 0; i < nirq; i++) {
+        if (irqs[i].fn == fn && irqs[i].arg == arg)
+            return;
+    }
+    if (nirq >= NIRQ)
+        return;
+    irqs[nirq].fn = fn;
+    irqs[nirq].arg = arg;
+    nirq++;
 }
+static int in_poll;
 void obsd_poll(void)
 {
-    if (irq_fn)
-        irq_fn(irq_arg);
+    int i;
+    if (in_poll)
+        return;
+    in_poll = 1;
+    for (i = 0; i < nirq; i++)
+        irqs[i].fn(irqs[i].arg);
     run_timeouts();
     run_tasks();
+    in_poll = 0;
 }
 int tsleep_nsec(const void *ident, int pri, const char *wmesg, uint64_t nsec)
 {
@@ -713,10 +770,19 @@ int bus_dmamem_alloc(bus_dma_tag_t t, bus_size_t size, bus_size_t align, bus_siz
     (void)flags;
     if (align < 16)
         align = 16;
+    /* The boot page tables identity-map 0..12 GiB (2 MiB pages). The
+     * arena is BSS inside that window, so the address programmed into
+     * a device is the same bits as the pointer we dereference. A buffer
+     * outside that window cannot be used for DMA. */
     uintptr_t raw = (uintptr_t)arena_alloc((size_t)size + align, 1);
     if (!raw)
         return ENOMEM;
     uintptr_t aligned = (raw + align - 1) & ~(align - 1);
+    /* Pointers live in the low identity map (link address 1 MiB). The
+     * alias at 0x8000000000 is a different virtual address for the same
+     * pages; a buffer there would not be a legal DMA address. */
+    if (aligned >= (12ull << 30))
+        panic("DMA buffer is outside the identity map");
     seg->ds_addr = aligned;
     seg->ds_len = size;
     *rseg = 1;
@@ -796,6 +862,8 @@ int pci_mapreg_map(struct pci_attach_args *pa, int reg, pcireg_t type, int flags
         pcireg_t hi = pci_conf_read(pa->pa_pc, pa->pa_tag, reg + 4);
         base |= (uint64_t)hi << 32;
     }
+    if (base >= (12ull << 30))
+        panic("PCI BAR is outside the 12 GiB identity map");
     pci_conf_write(pa->pa_pc, pa->pa_tag, reg, 0xffffffffu);
     pcireg_t mask = pci_conf_read(pa->pa_pc, pa->pa_tag, reg);
     pci_conf_write(pa->pa_pc, pa->pa_tag, reg, bar);
@@ -810,6 +878,19 @@ int pci_mapreg_map(struct pci_attach_args *pa, int reg, pcireg_t type, int flags
         *addr = base;
     if (size)
         *size = sz ? sz : 0x1000;
+    /* Device registers must not sit in a write-back 2 MiB page. The
+     * framebuffer stays write-back; only the pages this BAR covers
+     * become uncacheable. pd_tables is shared by both identity maps. */
+    if (base >= 0xC0000000ull) {
+        extern uint64_t pd_tables[];
+        uint64_t end = base + (sz ? sz : 0x1000);
+        uint64_t page;
+        for (page = base & ~0x1fffffull; page < end && page < (12ull << 30); page += 0x200000ull)
+            pd_tables[page >> 21] = (page & ~0xfffull) | 0x9Bull;
+        uint64_t cr3;
+        __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+        __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+    }
     return 0;
 }
 int pci_intr_map_msix(struct pci_attach_args *pa, int vec, pci_intr_handle_t *ih)
@@ -906,6 +987,8 @@ void if_attach(struct ifnet *ifp)
 {
     if (ifp->if_xname[0] == 0)
         strlcpy(ifp->if_xname, "iwm0", sizeof ifp->if_xname);
+    ifp->if_rcv.ifiq_if = ifp;
+    ifp->if_snd.ifq_if = ifp;
 }
 int if_setlladdr(struct ifnet *ifp, const uint8_t *lladdr)
 {
@@ -914,7 +997,11 @@ int if_setlladdr(struct ifnet *ifp, const uint8_t *lladdr)
     return 0;
 }
 void if_deactivate(struct ifnet *ifp) { ifp->if_flags &= ~IFF_RUNNING; }
-void if_link_state_change(struct ifnet *ifp) { (void)ifp; }
+void wifi_netif_link(struct ifnet *ifp, int up);
+void if_link_state_change(struct ifnet *ifp)
+{
+    wifi_netif_link(ifp, LINK_STATE_IS_UP(ifp->if_link_state));
+}
 int if_addgroup(struct ifnet *ifp, const char *g)
 {
     (void)ifp;
@@ -940,6 +1027,121 @@ void if_input(struct ifnet *ifp, struct mbuf_list *ml)
             m_freem(m);
     }
 }
+int ifiq_input(struct ifiqueue *q, struct mbuf_list *ml)
+{
+    if_input(q ? q->ifiq_if : NULL, ml);
+    return 0;
+}
+void if_rxr_init(struct if_rxring *r, unsigned lwm, unsigned hi)
+{
+    (void)lwm;
+    r->rxr_limit = hi;
+    r->rxr_inuse = 0;
+}
+unsigned if_rxr_get(struct if_rxring *r, unsigned max)
+{
+    unsigned room = r->rxr_limit - r->rxr_inuse;
+    if (room > max)
+        room = max;
+    r->rxr_inuse += room;
+    return room;
+}
+void if_rxr_put(struct if_rxring *r, unsigned n)
+{
+    if (n > r->rxr_inuse)
+        r->rxr_inuse = 0;
+    else
+        r->rxr_inuse -= n;
+}
+int if_rxr_inuse(struct if_rxring *r) { return (int)r->rxr_inuse; }
+void if_rxr_livelocked(struct if_rxring *r) { (void)r; }
+int if_rxr_ioctl(struct if_rxrinfo *info, void *unused, unsigned maxlen, struct if_rxring *r)
+{
+    (void)info;
+    (void)unused;
+    (void)maxlen;
+    (void)r;
+    return ENOTTY;
+}
+void ifq_restart(struct ifqueue *q)
+{
+    struct ifnet *ifp = q ? q->ifq_if : NULL;
+    if (ifp && ifp->if_qstart)
+        ifp->if_qstart(ifp);
+}
+void ifq_serialize(struct ifqueue *q, struct task *t)
+{
+    (void)q;
+    if (t && t->t_func)
+        t->t_func(t->t_arg);
+}
+void mii_attach(struct device *dev, struct mii_data *mii, uint32_t cap, int phy, int off, int flags)
+{
+    (void)dev;
+    (void)mii;
+    (void)cap;
+    (void)phy;
+    (void)off;
+    (void)flags;
+}
+void mii_detach(struct mii_data *mii, int phy, int off)
+{
+    (void)mii;
+    (void)phy;
+    (void)off;
+}
+void mii_down(struct mii_data *mii) { (void)mii; }
+void mii_pollstat(struct mii_data *mii) { (void)mii; }
+void mii_tick(struct mii_data *mii)
+{
+    int bmsr;
+    if (!mii || !mii->mii_readreg || !mii->mii_ifp || !mii->mii_ifp->if_softc)
+        return;
+    /* BMSR link bit is latched low; read it twice. */
+    bmsr = mii->mii_readreg((struct device *)mii->mii_ifp->if_softc, 0, MII_BMSR);
+    bmsr = mii->mii_readreg((struct device *)mii->mii_ifp->if_softc, 0, MII_BMSR);
+    if (bmsr & BMSR_LINK) {
+        mii->mii_media_status = IFM_ACTIVE | IFM_AVALID;
+        mii->mii_media_active = IFM_ETHER | IFM_1000_T;
+    } else {
+        mii->mii_media_status = IFM_AVALID;
+        mii->mii_media_active = IFM_ETHER | IFM_NONE;
+    }
+}
+int mii_mediachg(struct mii_data *mii)
+{
+    (void)mii;
+    return 0;
+}
+uint32_t ether_crc32_be(const uint8_t *buf, size_t len)
+{
+    uint32_t crc = 0xffffffffu;
+    size_t i;
+    int b;
+    for (i = 0; i < len; i++) {
+        crc ^= (uint32_t)buf[i] << 24;
+        for (b = 0; b < 8; b++)
+            crc = (crc & 0x80000000u) ? (crc << 1) ^ 0x04c11db7u : crc << 1;
+    }
+    return crc;
+}
+void pci_set_powerstate(pci_chipset_tag_t pc, pcitag_t tag, int state)
+{
+    (void)pc;
+    (void)tag;
+    (void)state;
+}
+void pci_intr_disestablish(pci_chipset_tag_t pc, void *ih)
+{
+    (void)pc;
+    (void)ih;
+}
+void bus_space_unmap(bus_space_tag_t t, bus_space_handle_t h, bus_size_t sz)
+{
+    (void)t;
+    (void)h;
+    (void)sz;
+}
 int ether_output(struct ifnet *ifp, struct mbuf *m, struct sockaddr *dst, struct rtentry *rt)
 {
     (void)dst;
@@ -947,13 +1149,16 @@ int ether_output(struct ifnet *ifp, struct mbuf *m, struct sockaddr *dst, struct
     ifq_enqueue(&ifp->if_snd, m);
     if (ifp->if_start)
         ifp->if_start(ifp);
+    else if (ifp->if_qstart)
+        ifp->if_qstart(ifp);
     return 0;
 }
 void ether_ifattach(struct ifnet *ifp) { if_attach(ifp); }
 void ether_ifdetach(struct ifnet *ifp) { (void)ifp; }
-int ether_ioctl(struct ifnet *ifp, unsigned long cmd, caddr_t data)
+int ether_ioctl(struct ifnet *ifp, struct arpcom *ac, unsigned long cmd, caddr_t data)
 {
     (void)ifp;
+    (void)ac;
     (void)cmd;
     (void)data;
     return 0;

@@ -1035,10 +1035,12 @@ remote_handle_line:
     test    eax, eax
     jz      .h11
     mov     rdi, rbx
-    mov     rax, rsp
+    push    r12
+    mov     r12, rsp
     and     rsp, -16
     call    wifi_command
-    mov     rsp, rax
+    mov     rsp, r12
+    pop     r12
     jmp     .yes
 .h11:
     mov     rdi, rbx

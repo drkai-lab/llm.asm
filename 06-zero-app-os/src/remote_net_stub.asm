@@ -7,6 +7,7 @@ global net_chat_complete
 global net_ops_init
 global net_ops_status
 global iwm_try_attach
+global re_try_attach
 global wifi_command
 global obsd_poll
 
@@ -25,6 +26,7 @@ net_ops_status:
     jmp     console_write_cstr
 
 iwm_try_attach:
+re_try_attach:
 obsd_poll:
     ret
 

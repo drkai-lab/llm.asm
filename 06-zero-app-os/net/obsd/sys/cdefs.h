@@ -1,18 +1,23 @@
-#ifndef _SYS_CDEFS_H_
-#define _SYS_CDEFS_H_
-#define __dead __attribute__((noreturn))
-#define __unused __attribute__((unused))
+#ifndef _OBSD_SYS_CDEFS_H_
+#define _OBSD_SYS_CDEFS_H_
+#include_next <sys/cdefs.h>
+#ifndef __packed
 #define __packed __attribute__((__packed__))
+#endif
+#ifndef __aligned
 #define __aligned(x) __attribute__((__aligned__(x)))
-#define __BEGIN_DECLS
-#define __END_DECLS
-#define __bounded__(a, b, c)
+#endif
+#ifndef __dead
+#define __dead __attribute__((noreturn))
+#endif
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 #ifndef __predict_false
 #define __predict_false(x) (x)
 #define __predict_true(x) (x)
 #endif
-#define __BEGIN_DECLS
-#define __END_DECLS
-#define __BSD_VISIBLE 1
-#define __POSIX_VISIBLE 200809
+#ifndef __bounded__
+#define __bounded__(a, b, c)
+#endif
 #endif

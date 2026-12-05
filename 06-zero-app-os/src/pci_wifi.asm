@@ -9,10 +9,12 @@ default rel
 
 section .text
 global pci_scan_report
+global pci_cfg_read
 
 extern console_write_cstr
 extern console_putc
 extern iwm_try_attach
+extern re_try_attach
 
 ; edi=bus esi=dev edx=fn ecx=off -> eax. Clobbers rdi,rsi,rdx,rcx,rax.
 pci_cfg_read:
@@ -467,10 +469,12 @@ pci_scan_report:
     call    console_write_cstr
     lea     rdi, [rel msg_t100b]
     call    console_write_cstr
-    mov     rax, rsp
+    ; rax is caller-saved, so a C callee would destroy a copy kept there.
+    mov     r12, rsp
     and     rsp, -16
     call    iwm_try_attach
-    mov     rsp, rax
+    call    re_try_attach
+    mov     rsp, r12
 .ret:
     pop     r13
     pop     r12
