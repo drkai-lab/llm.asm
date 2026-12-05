@@ -11,6 +11,10 @@ extern uint64_t g_efi_systab;
 extern uint64_t g_sdhci_base;
 extern int printf(const char *, ...);
 
+uint32_t g_sdio_base;
+uint32_t g_sdio_irq;
+static int capture_sdio;
+
 static void eisa_id(uint32_t id, char *out)
 {
     static const char H[] = "0123456789ABCDEF";
@@ -46,15 +50,20 @@ static void hid_text(lai_variable_t *var, char *out, int cap)
 
 static int eval_int(lai_nsnode_t *node, uint64_t *out)
 {
+    lai_state_t st;
     lai_variable_t var = LAI_VAR_INITIALIZER;
-    if (!node || lai_eval(&var, node, NULL) != LAI_ERROR_NONE)
+    lai_init_state(&st);
+    if (!node || lai_eval(&var, node, &st) != LAI_ERROR_NONE) {
+        lai_finalize_state(&st);
         return -1;
+    }
     if (var.type != LAI_INTEGER) {
         lai_var_finalize(&var);
         return -1;
     }
     *out = var.integer;
     lai_var_finalize(&var);
+    lai_finalize_state(&st);
     return 0;
 }
 
@@ -64,13 +73,18 @@ static void print_crs(lai_nsnode_t *dev)
 {
     lai_nsnode_t *crs_node = lai_ns_get_child(dev, "_CRS");
     lai_variable_t crs = LAI_VAR_INITIALIZER;
+    lai_state_t st;
     uint8_t *p;
     size_t left;
     int shown = 0;
-    if (!crs_node || lai_eval(&crs, crs_node, NULL) != LAI_ERROR_NONE)
+    lai_init_state(&st);
+    if (!crs_node || lai_eval(&crs, crs_node, &st) != LAI_ERROR_NONE) {
+        lai_finalize_state(&st);
         return;
+    }
     if (crs.type != LAI_BUFFER || !crs.buffer_ptr || !crs.buffer_ptr->content) {
         lai_var_finalize(&crs);
+        lai_finalize_state(&st);
         return;
     }
     p = crs.buffer_ptr->content;
@@ -89,6 +103,8 @@ static void print_crs(lai_nsnode_t *dev)
                 uint32_t len = (uint32_t)p[16] | ((uint32_t)p[17] << 8) | ((uint32_t)p[18] << 16) |
                                ((uint32_t)p[19] << 24);
                 printf("[acpi]   mem %p len %u\n", (void *)(uintptr_t)base, len);
+                if (capture_sdio && !g_sdio_base)
+                    g_sdio_base = base;
                 shown++;
                 break;
             } else if (p[0] == 0x86 && step >= 12) {
@@ -97,10 +113,16 @@ static void print_crs(lai_nsnode_t *dev)
                 uint32_t len = (uint32_t)p[8] | ((uint32_t)p[9] << 8) | ((uint32_t)p[10] << 16) |
                                ((uint32_t)p[11] << 24);
                 printf("[acpi]   mem %p len %u\n", (void *)(uintptr_t)base, len);
+                if (capture_sdio && !g_sdio_base)
+                    g_sdio_base = base;
                 shown++;
                 break;
             } else if (p[0] == 0x89 && step >= 5 && p[4]) {
-                printf("[acpi]   irq %u\n", (unsigned)p[5]);
+                uint32_t irq = (uint32_t)p[5] | ((uint32_t)p[6] << 8) | ((uint32_t)p[7] << 16) |
+                               ((uint32_t)p[8] << 24);
+                printf("[acpi]   irq %u\n", irq);
+                if (capture_sdio && !g_sdio_irq)
+                    g_sdio_irq = irq;
                 shown++;
             }
         } else {
@@ -123,11 +145,117 @@ static void print_crs(lai_nsnode_t *dev)
         left -= step;
     }
     printf("[acpi] crs done\n");
+    lai_finalize_state(&st);
 }
 
 static int is_sdhci(const char *hid)
 {
     return hid && strcmp(hid, "80860F14") == 0;
+}
+
+/* GPO2 is the Bay Trail SUS GPIO block. Field bit 3 is WFD3, ACPI pin 0x14.
+ * Linux's SUS pad map puts pin 20 at hardware pad 0. */
+static const uint8_t sus_pad[44] = {
+    29, 33, 30, 31, 32, 34, 36, 35, 38, 37, 18, 7,  11, 20, 17, 1,  8,  10, 19, 12, 0,  2,
+    23, 39, 28, 27, 22, 21, 24, 25, 26, 51, 56, 54, 49, 55, 48, 57, 50, 58, 52, 53, 59, 40
+};
+static void byt_drive(int pin, int level)
+{
+    uint32_t reg;
+    volatile uint32_t *p;
+    uint32_t v;
+    extern void obsd_mark_uncached(uint64_t base, uint64_t len);
+    if (pin < 0 || pin >= 44)
+        return;
+    obsd_mark_uncached(0xFED0E000ull, 0x1000);
+    reg = 0xFED0E000u + (uint32_t)sus_pad[pin] * 16u + 8u;
+    p = (volatile uint32_t *)(uintptr_t)reg;
+    v = *p;
+    v &= ~(1u << 1);
+    v |= (1u << 2);
+    if (level)
+        v |= 1u;
+    else
+        v &= ~1u;
+    *p = v;
+    printf("[gpio] GPO2 pin %d level %d\n", pin, level);
+}
+
+static uint8_t gpio_rb(uint64_t o, void *u) { (void)o; (void)u; return 0; }
+static uint16_t gpio_rw(uint64_t o, void *u) { (void)o; (void)u; return 0; }
+static uint32_t gpio_rd(uint64_t o, void *u) { (void)o; (void)u; return 0; }
+static uint64_t gpio_rq(uint64_t o, void *u) { (void)o; (void)u; return 0; }
+static void gpio_wb(uint64_t o, uint8_t v, void *u)
+{
+    (void)u;
+    if (o == 0)
+        byt_drive(0x14, (v >> 3) & 1);
+}
+static void gpio_ww(uint64_t o, uint16_t v, void *u) { (void)o; (void)v; (void)u; }
+static void gpio_wd(uint64_t o, uint32_t v, void *u) { (void)o; (void)v; (void)u; }
+static void gpio_wq(uint64_t o, uint64_t v, void *u) { (void)o; (void)v; (void)u; }
+static const struct lai_opregion_override gpio_ov = {
+    gpio_rb, gpio_rw, gpio_rd, gpio_rq, gpio_wb, gpio_ww, gpio_wd, gpio_wq
+};
+
+static lai_nsnode_t *find_path(const char *a, const char *b)
+{
+    lai_nsnode_t *n = lai_resolve_path(NULL, a);
+    if (!n && b)
+        n = lai_resolve_path(NULL, b);
+    return n;
+}
+
+static int call_method(const char *a, const char *b, int argc, uint64_t x, uint64_t y)
+{
+    lai_nsnode_t *n = find_path(a, b);
+    lai_state_t st;
+    lai_variable_t args[2];
+    int rc;
+    if (!n)
+        return -1;
+    lai_init_state(&st);
+    if (argc == 0)
+        rc = lai_eval(NULL, n, &st);
+    else {
+        memset(args, 0, sizeof args);
+        args[0].type = LAI_INTEGER;
+        args[0].integer = x;
+        args[1].type = LAI_INTEGER;
+        args[1].integer = y;
+        rc = lai_eval_args(NULL, n, &st, argc, args);
+    }
+    lai_finalize_state(&st);
+    return rc == LAI_ERROR_NONE ? 0 : -1;
+}
+
+/* SDIO WLAN is \_SB.SDHB (INT33BB / 80860F15), not the eMMC 80860F14.
+ * _CRS reads BIOS NVS. _PS0 clears GPO2.WFD3 (SUS pin 0x14) once _REG
+ * has marked the GPIO region available. */
+static void t100_sdio(void)
+{
+    lai_nsnode_t *sdhb = find_path("\\_SB.SDHB", "\\_SB_.SDHB");
+    lai_nsnode_t *gpop;
+    if (!sdhb)
+        return;
+    printf("[acpi] T100TAL SDIO host \\_SB.SDHB\n");
+    capture_sdio = 1;
+    print_crs(sdhb);
+    capture_sdio = 0;
+    print_crs(find_path("\\_SB.SDHB.BRCM", "\\_SB_.SDHB.BRCM"));
+    gpop = find_path("\\_SB.GPO2.GPOP", "\\_SB_.GPO2.GPOP");
+    if (gpop)
+        lai_ns_override_opregion(gpop, &gpio_ov, NULL);
+    if (call_method("\\_SB.GPO2._REG", "\\_SB_.GPO2._REG", 2, 8, 1) != 0)
+        printf("[acpi] GPO2._REG failed\n");
+    if (call_method("\\_SB.SDHB._PS0", "\\_SB_.SDHB._PS0", 0, 0, 0) != 0)
+        printf("[acpi] SDHB._PS0 failed\n");
+    else
+        printf("[acpi] SDHB._PS0 ok\n");
+    if (call_method("\\_SB.SDHB.BRCM._PS0", "\\_SB_.SDHB.BRCM._PS0", 0, 0, 0) != 0)
+        printf("[acpi] BRCM._PS0 failed\n");
+    else
+        printf("[acpi] BRCM._PS0 ok\n");
 }
 
 void acpi_bringup(void)
@@ -219,18 +347,27 @@ void acpi_bringup(void)
             lai_nsnode_t *pr0 = lai_ns_get_child(node, "_PR0");
             saw_sdhci = 1;
             printf("[acpi] 80860F14 _PS0 %s _PR0 %s\n", ps0 ? "yes" : "no", pr0 ? "yes" : "no");
-            if (ps0 && lai_eval(NULL, ps0, NULL) != LAI_ERROR_NONE)
-                printf("[acpi] _PS0 eval failed\n");
+            if (ps0) {
+                lai_state_t st;
+                lai_init_state(&st);
+                if (lai_eval(NULL, ps0, &st) != LAI_ERROR_NONE)
+                    printf("[acpi] _PS0 eval failed\n");
+                lai_finalize_state(&st);
+            }
             if (pr0) {
+                lai_state_t st;
                 lai_variable_t pkg = LAI_VAR_INITIALIZER;
-                if (lai_eval(&pkg, pr0, NULL) == LAI_ERROR_NONE && pkg.type == LAI_PACKAGE &&
+                lai_init_state(&st);
+                if (lai_eval(&pkg, pr0, &st) == LAI_ERROR_NONE && pkg.type == LAI_PACKAGE &&
                     pkg.pkg_ptr)
                     printf("[acpi] _PR0 package entries %u\n", (unsigned)pkg.pkg_ptr->size);
                 lai_var_finalize(&pkg);
+                lai_finalize_state(&st);
             }
         }
         printed++;
     }
     if (!saw_sdhci)
         printf("[acpi] HID 80860F14 is not in this DSDT\n");
+    t100_sdio();
 }

@@ -847,6 +847,20 @@ pcireg_t pci_mapreg_type(pci_chipset_tag_t pc, pcitag_t tag, int reg)
 {
     return pci_conf_read(pc, tag, reg) & 0xf;
 }
+void obsd_mark_uncached(uint64_t base, uint64_t len)
+{
+    extern uint64_t pd_tables[];
+    uint64_t end = base + (len ? len : 0x1000);
+    uint64_t page;
+    if (base < 0xC0000000ull || base >= (12ull << 30))
+        return;
+    for (page = base & ~0x1fffffull; page < end && page < (12ull << 30); page += 0x200000ull)
+        pd_tables[page >> 21] = (page & ~0xfffull) | 0x9Bull;
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+}
+
 int pci_mapreg_map(struct pci_attach_args *pa, int reg, pcireg_t type, int flags,
                    bus_space_tag_t *tag, bus_space_handle_t *handle, bus_addr_t *addr,
                    bus_size_t *size, bus_size_t maxsz)

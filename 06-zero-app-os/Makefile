@@ -180,6 +180,12 @@ wpa-test: $(BUILD)/net/wpa_kdf.o $(BUILD)/net/eth_frame.o $(BUILD)/net/obsd_kern
 	$(BUILD)/eth_loop_test
 	gcc -std=gnu11 net/nvram_check.c -o $(BUILD)/nvram_check
 
+dsdt-test:
+	@mkdir -p $(BUILD)
+	gcc -std=gnu11 -O1 -Ithird_party/lai/include net/dsdt_lai_test.c third_party/lai/core/*.c \
+		-o $(BUILD)/dsdt_lai_test
+	$(BUILD)/dsdt_lai_test /tmp/dsdt/T100TAL-DSDT.dat
+
 clean:
 	rm -rf $(BUILD)
 

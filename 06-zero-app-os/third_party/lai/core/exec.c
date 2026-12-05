@@ -1374,6 +1374,37 @@ static int lai_parse_name(struct lai_amlname *out, uint8_t *code, int *pc, int l
     return 0;
 }
 
+/* ConnectField is a NameString or a Buffer (opcode 0x11). The pin
+ * connection is recorded in the AML; the following named field is still
+ * a normal bit in the GPIO operation region. */
+static int lai_skip_connect_field(uint8_t *method, int *pc, int limit) {
+    uint8_t lead;
+    if (*pc >= limit || method[*pc] != 2)
+        return 1;
+    (*pc)++;
+    if (*pc >= limit)
+        return 1;
+    lead = method[*pc];
+    if (lead == '\\' || lead == '^' || lead == '.' || lead == '/' ||
+        (lead >= 'A' && lead <= 'Z') || lead == '_') {
+        struct lai_amlname name;
+        return lai_parse_name(&name, method, pc, limit);
+    }
+    if (lead == 0x11) {
+        size_t pkg;
+        int start;
+        (*pc)++;
+        start = *pc;
+        if (lai_parse_varint(&pkg, method, pc, limit))
+            return 1;
+        if (start + (int)pkg > limit)
+            return 1;
+        *pc = start + (int)pkg;
+        return 0;
+    }
+    return 1;
+}
+
 // Process the top-most item of the execution stack.
 static lai_api_error_t lai_exec_process(lai_state_t *state) {
     lai_stackitem_t *item = lai_exec_peek_stack_back(state);
@@ -1830,8 +1861,14 @@ static lai_api_error_t lai_exec_process(lai_state_t *state) {
                         access_type = *(method + pc);
                         pc += 2;
                         break;
-                    case 2: // TODO: ConnectField
-                        lai_panic("ConnectField parsing isn't implemented");
+                    case 2: /* ConnectField: name or inline resource buffer */
+                        if (lai_skip_connect_field(method, &pc, limit))
+                            return LAI_ERROR_EXECUTION_FAILURE;
+                        break;
+                    case 3: /* ExtendedAccessField: type, attrib, length */
+                        pc += 4;
+                        if (pc <= limit)
+                            access_type = method[pc - 3];
                         break;
                     default: // NamedField
                         // TODO: Partially failing to parse a Field() is a bad idea.
@@ -2881,8 +2918,14 @@ static lai_api_error_t lai_exec_parse(int parse_mode, lai_state_t *state) {
                         access_type = *(method + pc);
                         pc += 2;
                         break;
-                    case 2: // TODO: ConnectField
-                        lai_panic("ConnectField parsing isn't implemented");
+                    case 2: /* ConnectField: name or inline resource buffer */
+                        if (lai_skip_connect_field(method, &pc, limit))
+                            return LAI_ERROR_EXECUTION_FAILURE;
+                        break;
+                    case 3: /* ExtendedAccessField: type, attrib, length */
+                        pc += 4;
+                        if (pc <= limit)
+                            access_type = method[pc - 3];
                         break;
                     default: // NamedField
                              // TODO: Partially failing to parse a Field() is a bad idea.
@@ -2946,8 +2989,14 @@ static lai_api_error_t lai_exec_parse(int parse_mode, lai_state_t *state) {
                         access_type = *(method + pc);
                         pc += 2;
                         break;
-                    case 2: // TODO: ConnectField
-                        lai_panic("ConnectField parsing isn't implemented");
+                    case 2: /* ConnectField: name or inline resource buffer */
+                        if (lai_skip_connect_field(method, &pc, limit))
+                            return LAI_ERROR_EXECUTION_FAILURE;
+                        break;
+                    case 3: /* ExtendedAccessField: type, attrib, length */
+                        pc += 4;
+                        if (pc <= limit)
+                            access_type = method[pc - 3];
                         break;
                     default: // NamedField
                         // TODO: Partially failing to parse a Field() is a bad idea.

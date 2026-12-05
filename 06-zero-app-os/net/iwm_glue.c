@@ -88,6 +88,9 @@ static int tok(const char *s, char *out, int cap)
 
 static void wifi_status(void)
 {
+    extern uint32_t g_sdio_base, g_sdio_irq;
+    if (g_sdio_base)
+        printf("[wifi] sdio host mem %x irq %u. bwfm(4) is not linked\n", g_sdio_base, g_sdio_irq);
     if (!iwm_found) {
         printf("[wifi] iwm0 absent (want 8086:2526). firmware module iwm-9260-46\n");
         return;
