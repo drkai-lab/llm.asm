@@ -65,7 +65,7 @@ if [ "\$grub_platform" = "efi" ]; then
 fi
 # 1366x768 is the T100TAL panel. 1024x768 is the historical Bochs mode.
 # The kernel accepts any 32 bpp direct-color GOP mode (pitch may exceed width*4).
-set gfxmode=1366x768x32,1024x768x32,auto
+set gfxmode=1440x900x32,1366x768x32,1024x768x32,auto
 set gfxpayload=keep
 
 menuentry "builtin (on-device model)" {

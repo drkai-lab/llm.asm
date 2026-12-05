@@ -172,7 +172,7 @@ Proxmox can pass the same second serial as a `socket` or a pty and run the bridg
 
 ### Framebuffer, 32-bit UEFI, keyboard
 
-The GOP/VBE framebuffer is used when it is 32 bpp direct color, at least 640x480, and inside the identity map. Pitch may be wider than `width*4` (the T100 panel is 1366x768). Otherwise the kernel still programs Bochs to 1024x768. `scripts/mkiso.sh` asks GRUB for `1366x768x32` then `1024x768x32`. With `grub-efi-ia32-bin` and `grub-efi-amd64-bin` installed, `grub-mkrescue` embeds **bootia32.efi** (T100TAL's 32-bit UEFI loads the 64-bit kernel through Multiboot) and **bootx64.efi** (X395). A second menu entry passes `remote_only=1 backend=remote transport=net`.
+The GOP/VBE framebuffer is used when it is 32 bpp direct color, at least 640x480, and inside the identity map. Pitch may be wider than `width*4` (the T100 panel is 1366x768). Otherwise the kernel still programs Bochs to 1024x768. `scripts/mkiso.sh` asks GRUB for `1440x900x32`, then `1366x768x32`, then `1024x768x32`. With `grub-efi-ia32-bin` and `grub-efi-amd64-bin` installed, `grub-mkrescue` embeds **bootia32.efi** (T100TAL's 32-bit UEFI loads the 64-bit kernel through Multiboot) and **bootx64.efi** (X395). A second menu entry passes `remote_only=1 backend=remote transport=net`.
 
 There is no hard dependency on PS/2. If port `0x64` reads as `0xFF`, the 8042 setup is skipped. `../shared/usb2ps2.asm` still polls xHCI and feeds the same keyboard path, which covers the T100 dock keyboard. A USB keyboard is the fallback if the dock hub is not in boot protocol.
 
@@ -189,6 +189,26 @@ Confirmed on the machines:
 | T100TAL, Atom Z3735D, 32-bit UEFI | Broadcom BCM43340/2 on SDIO (module AP6234) | SDIO vendor `02d0` device `a94d`. F1 signature at `0x18000000` is `0x1602a94c` (chip `0xa94c`, rev 2). Functions `:1` and `:2` are WLAN, `:3` is Bluetooth (class `02`). Firmware `brcmfmac43340-sdio.bin` (no clm_blob). |
 
 The T100TAL SDIO host is ACPI `sdhci_acpi` (Bay Trail). It is not a PCI network function, and on that board it is not the PCI SDHCI IDs `8086:0f14` / `0f16` / `0f50`. Those PCI IDs are still labeled if some other machine has them. The only wired NIC Linux saw on the T100TAL was a USB ethernet (`enp0s20u1c2`).
+
+### MacBook Air Mid 2012 13-inch (A1466, MacBookAir5,2)
+
+The wireless card is a Broadcom BCM43224, PCI `14e4:4353` (Apple AirPort Extreme). Linux `brcmsmac` lists that ID, along with `14e4:0576` for the same chip, BCM4313 `14e4:4727`, and BCM43225 `14e4:4357`. It is not a BCM4331 or a BCM4360. An Arch thread on a MacBook Air 5,2 shows `lspci` as `BCM43224 [14e4:4353]`, and a Trisquel thread on the 2012 13-inch names the same chip.
+
+`brcmsmac` loads `brcm/bcm43xx-0.fw` and `brcm/bcm43xx_hdr-0.fw` from linux-firmware (version 610.812). The licence file is `LICENCE.broadcom_bcm43xx`: redistributable, unmodified, for use with the Broadcom chip it was built for. There is no separate N-PHY blob. The N-PHY microcode is section index 10 inside `bcm43xx-0.fw`. Pass both files as Multiboot modules. Do not commit them.
+
+`net/brcms_fw.c` walks that header the same way `brcms_ucode_init_buf` does, and the PCI probe prints `[brcmsmac] BCM43224 14e4:4353`. The rest of `brcmsmac` (`main.c`, `phy/phy_n.c`) binds through Linux `bcma`, and `bcma` is GPL-2.0-only, so it is not linked. `wifi scan` cannot start the radio until that bus path exists. `b43` is the OSS driver for BCM4331, and `brcmfmac` for BCM4360. Neither is this card.
+
+Ivy Bridge has AVX and does not have AVX2, FMA, or F16C. The GRUB default for this image is `remote_only`. The builtin entry still exists. `zapp_ai_init` prints `[ai] CPU has no AVX2+FMA+F16C; on-device MiniCPM5-2B is disabled.` and does not enter the AVX2 engine. There is no built-in Ethernet port. GRUB asks for `1440x900x32` first. Apple EFI is 64-bit, so the boot file is `bootx64.efi`. Hold Option at power-on and choose the USB disk.
+
+The internal keyboard is USB on the Panther Point EHCI controller, not xHCI and not PS/2. `net/ehci_hid.c` polls a high-speed HID boot keyboard on an EHCI root port. A full-speed keyboard behind the internal high-speed hub needs split transactions, which are not implemented, so the built-in keyboard may not type after GRUB exits. GRUB's own USB drivers still run the menu.
+
+```bash
+TARGET=mba2012 FW_BRCMSMAC=/path/bcm43xx-0.fw \
+  FW_BRCMSMAC_HDR=/path/bcm43xx_hdr-0.fw \
+  OUT=/opt/cursor/artifacts/mba2012.iso bash scripts/mkimage.sh
+```
+
+Write the stick with `dd`, Rufus in DD mode, or balenaEtcher. Rufus ISO mode breaks the UEFI boot.
 
 The board NVRAM is not a file in `/lib/firmware`. Linux read EFI variable `nvram`, GUID `74b00bd9-805a-4d61-b51f-43268123d113` (`brcmf_fw_nvram_from_efi`). Strip the 4-byte efivarfs attribute header:
 
@@ -278,6 +298,19 @@ dd if="$EFI" bs=1 skip=4 of=brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
 ```bash
 TARGET=x395 FW_9260=/path/iwlwifi-9260-th-b0-jf-b0-46.ucode bash scripts/mkimage.sh
 TARGET=t100tal FW_BCM=/path/brcmfmac43340-sdio.bin NVRAM=/path/nvram.txt bash scripts/mkimage.sh
+```
+
+### MacBook Air Mid 2012 13インチ（A1466、MacBookAir5,2）
+
+無線は Broadcom BCM43224、PCI `14e4:4353` です。Linux の `brcmsmac`（ISC）がこの ID を扱います。BCM4331 でも BCM4360 でもありません。ファームウェアは linux-firmware の `brcm/bcm43xx-0.fw` と `brcm/bcm43xx_hdr-0.fw`（ライセンス `LICENCE.broadcom_bcm43xx`）で、Multiboot モジュールとして渡します。N-PHY のマイクロコードはその中の索引 10 です。`bcma` バスは GPL-2.0 なのでリンクしていません。そのため `[brcmsmac]` はカードとファームウェアを表示しますが、電波のスキャンはまだ始まりません。
+
+CPU は Ivy Bridge で AVX はあり、AVX2/FMA/F16C はありません。GRUB の既定は `remote_only` です。builtin を選ぶと `[ai] CPU has no AVX2+FMA+F16C` と出て内蔵モデルには入りません。有線 LAN はありません。画面は `1440x900x32` を先に要求します。起動は 64-bit の `bootx64.efi` です。電源投入時に Option キーを押して USB を選びます。
+
+内蔵キーボードは EHCI 上の USB HID です。xHCI の `usb2ps2` では届きません。`ehci_hid.c` はルートポートの高速ブートキーボードを読みます。内蔵キーボードが高速ハブの先のフルスピードだとスプリット転送が要り、それは未実装です。GRUB のメニューは GRUB 自身の USB で操作できます。
+
+```bash
+TARGET=mba2012 FW_BRCMSMAC=/path/bcm43xx-0.fw \
+  FW_BRCMSMAC_HDR=/path/bcm43xx_hdr-0.fw bash scripts/mkimage.sh
 ```
 
 起動のたびに `[safety] read-only boot: no storage drivers, no EFI var writes` を出します。NVMe、AHCI、USB マスストレージ、EFI の SetVariable はありません。`sdmmc_mem.c` はリンクせず、SDHCI は `_HID` が `INT33BB` の `\_SB.SDHB` にだけ接続します。`80860F14`（eMMC と SD カード）の `_PS0` は実行しません。GRUB は `save_env` を呼びません。

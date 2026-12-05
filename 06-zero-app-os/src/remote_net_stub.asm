@@ -11,6 +11,9 @@ global re_try_attach
 global wifi_command
 global obsd_poll
 global acpi_bringup
+global brcms_try_attach
+global ehci_hid_init
+global ehci_kbd_byte
 
 extern console_write_cstr
 
@@ -28,8 +31,14 @@ net_ops_status:
 
 iwm_try_attach:
 re_try_attach:
+brcms_try_attach:
+ehci_hid_init:
 obsd_poll:
 acpi_bringup:
+    ret
+
+ehci_kbd_byte:
+    mov     eax, -1
     ret
 
 wifi_command:

@@ -91,8 +91,15 @@ static int tok(const char *s, char *out, int cap)
 static void wifi_status(void)
 {
     extern uint32_t g_sdio_base, g_sdio_irq;
+    extern int g_brcms_present, g_brcms_fw_ok;
+    extern uint16_t g_brcms_devid;
+    extern uint32_t g_brcms_ucode_len;
     if (g_sdio_base)
         printf("[wifi] sdio host mem %x irq %u (INT33BB)\n", g_sdio_base, g_sdio_irq);
+    if (g_brcms_present)
+        printf("[wifi] brcmsmac BCM43224 14e4:%x firmware %s ucode %u\n",
+               (unsigned long)g_brcms_devid, g_brcms_fw_ok ? "loaded" : "missing",
+               g_brcms_ucode_len);
     if (!g_wifi_ic) {
         printf("[wifi] no radio (want 8086:2526 or INT33BB)\n");
         return;

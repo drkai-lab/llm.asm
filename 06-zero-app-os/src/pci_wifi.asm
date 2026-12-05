@@ -15,6 +15,7 @@ extern console_write_cstr
 extern console_putc
 extern iwm_try_attach
 extern re_try_attach
+extern brcms_try_attach
 
 ; edi=bus esi=dev edx=fn ecx=off -> eax. Clobbers rdi,rsi,rdx,rcx,rax.
 pci_cfg_read:
@@ -474,6 +475,7 @@ pci_scan_report:
     and     rsp, -16
     call    iwm_try_attach
     call    re_try_attach
+    call    brcms_try_attach
     mov     rsp, r12
 .ret:
     pop     r13

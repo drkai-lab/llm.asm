@@ -56,6 +56,8 @@ extern usb2ps2_init
 extern usb2ps2_poll
 extern usb2ps2_kbd_byte
 extern usb2ps2_mouse_byte
+extern ehci_hid_init
+extern ehci_kbd_byte
 global ps2_poll_all
 global ps2_pop_key
 global ps2_flush_keys
@@ -1480,6 +1482,12 @@ ps2_init:
     ; The dock keyboard on the T100 is USB; PS/2 is optional.
     mov     edi, [rel g_tsc_mhz]        ; calibrated by timer_init
     call    usb2ps2_init
+    push    rbx
+    mov     rbx, rsp
+    and     rsp, -16
+    call    ehci_hid_init
+    mov     rsp, rbx
+    pop     rbx
     ret
 
 ; void ps2_poll_all(void)
@@ -1655,6 +1663,14 @@ ps2_poll_all:
 
 .try_usb:
     call    usb2ps2_kbd_byte
+    test    eax, eax
+    jns     .kbd_byte
+    push    rbx
+    mov     rbx, rsp
+    and     rsp, -16
+    call    ehci_kbd_byte
+    mov     rsp, rbx
+    pop     rbx
     test    eax, eax
     jns     .kbd_byte
     call    usb2ps2_mouse_byte

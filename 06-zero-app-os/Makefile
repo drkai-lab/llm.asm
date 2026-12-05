@@ -83,7 +83,7 @@ LAI_SRC := $(wildcard third_party/lai/core/*.c) third_party/lai/helpers/resource
 CFLAGS += -Ithird_party/lai/include
 NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c \
 	net/obsd_kern.c net/wpa_kdf.c net/eth_frame.c net/wifi_netif.c net/iwm_glue.c \
-	net/re_glue.c net/bwfm_glue.c \
+	net/re_glue.c net/bwfm_glue.c net/brcms_fw.c net/brcms_glue.c net/ehci_hid.c \
 	$(LAI_SRC) $(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
 NET_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(NET_SRC))
 OBJS += $(NET_OBJ)
@@ -190,6 +190,8 @@ wpa-test: $(BUILD)/net/wpa_kdf.o $(BUILD)/net/eth_frame.o $(BUILD)/net/obsd_kern
 	gcc -std=gnu11 net/nvram_check.c -o $(BUILD)/nvram_check
 	gcc -std=gnu11 -Ithird_party/openbsd net/sdio_cmd_test.c -o $(BUILD)/sdio_cmd_test
 	$(BUILD)/sdio_cmd_test /tmp/fw/brcmfmac43340-sdio.bin
+	gcc -std=gnu11 -Inet net/brcms_fw_test.c net/brcms_fw.c -o $(BUILD)/brcms_fw_test
+	$(BUILD)/brcms_fw_test /tmp/fw/bcm43xx-0.fw /tmp/fw/bcm43xx_hdr-0.fw
 
 dsdt-test:
 	@mkdir -p $(BUILD)
