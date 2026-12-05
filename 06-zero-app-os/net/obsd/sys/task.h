@@ -14,6 +14,8 @@ int task_add(struct taskq *, struct task *);
 int task_del(struct taskq *, struct task *);
 int task_pending(struct task *);
 struct taskq *taskq_create(const char *, unsigned int, int, unsigned int);
+void taskq_barrier(struct taskq *);
+void taskq_destroy(struct taskq *);
 #define TASKQ_MPSAFE 0
 extern struct taskq *systq;
 #endif

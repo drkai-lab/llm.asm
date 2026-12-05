@@ -71,13 +71,20 @@ OBSD_SRC := $(wildcard third_party/openbsd/net80211/*.c) \
 	third_party/openbsd/dev/pci/if_iwm.c \
 	third_party/openbsd/dev/ic/re.c \
 	third_party/openbsd/dev/pci/if_re_pci.c \
+	third_party/openbsd/dev/ic/bwfm.c \
+	third_party/openbsd/dev/sdmmc/if_bwfm_sdio.c \
+	third_party/openbsd/dev/sdmmc/sdhc.c \
+	third_party/openbsd/dev/sdmmc/sdmmc.c \
+	third_party/openbsd/dev/sdmmc/sdmmc_io.c \
+	third_party/openbsd/dev/sdmmc/sdmmc_cis.c \
+	third_party/openbsd/dev/sdmmc/sdmmc_mem.c \
 	third_party/openbsd/kern/subr_tree.c
 LAI_SRC := $(wildcard third_party/lai/core/*.c) third_party/lai/helpers/resource.c \
 	net/lai_host.c net/acpi_enum.c
 CFLAGS += -Ithird_party/lai/include
 NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c \
 	net/obsd_kern.c net/wpa_kdf.c net/eth_frame.c net/wifi_netif.c net/iwm_glue.c \
-	net/re_glue.c \
+	net/re_glue.c net/bwfm_glue.c \
 	$(LAI_SRC) $(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
 NET_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(NET_SRC))
 OBJS += $(NET_OBJ)
@@ -119,6 +126,8 @@ $(BUILD)/net/eth_frame.o: net/eth_frame.c | $(BUILD)
 $(BUILD)/net/wifi_netif.o: net/wifi_netif.c | $(BUILD)
 	$(CC) $(OBSD_CFLAGS) -c $< -o $@
 $(BUILD)/net/re_glue.o: net/re_glue.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/bwfm_glue.o: net/bwfm_glue.c | $(BUILD)
 	$(CC) $(OBSD_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c | $(BUILD)
@@ -179,6 +188,8 @@ wpa-test: $(BUILD)/net/wpa_kdf.o $(BUILD)/net/eth_frame.o $(BUILD)/net/obsd_kern
 		-o $(BUILD)/eth_loop_test
 	$(BUILD)/eth_loop_test
 	gcc -std=gnu11 net/nvram_check.c -o $(BUILD)/nvram_check
+	gcc -std=gnu11 -Ithird_party/openbsd net/sdio_cmd_test.c -o $(BUILD)/sdio_cmd_test
+	$(BUILD)/sdio_cmd_test /tmp/fw/brcmfmac43340-sdio.bin
 
 dsdt-test:
 	@mkdir -p $(BUILD)

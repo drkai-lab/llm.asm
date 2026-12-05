@@ -34,7 +34,17 @@
 #define PZERO 22
 #define PCATCH 0x100
 #define IPL_NET 6
+#define IPL_SOFTNET IPL_NET
+#define IPL_BIO 5
 #define IPL_MPSAFE 0x100
+#define MAXPHYS (64 * 1024)
+#define QUIET 0
+#define UNCONF 0
+#define PWAIT 0
+#define PPAUSE 0
+#ifndef UINT_MAX
+#define UINT_MAX 4294967295u
+#endif
 #ifndef NULL
 #define NULL ((void *)0)
 #endif

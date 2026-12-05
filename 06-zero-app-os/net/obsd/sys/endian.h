@@ -23,6 +23,7 @@
 #define letoh16 le16toh
 #define letoh32 le32toh
 #define letoh64 le64toh
+static inline void htolem32(uint32_t *p, int n) { (void)p; (void)n; }
 #define htobe64(x) __builtin_bswap64((uint64_t)(x))
 #define be64toh(x) __builtin_bswap64((uint64_t)(x))
 #endif

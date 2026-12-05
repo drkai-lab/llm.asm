@@ -256,6 +256,14 @@ static void t100_sdio(void)
         printf("[acpi] BRCM._PS0 failed\n");
     else
         printf("[acpi] BRCM._PS0 ok\n");
+    {
+        extern uint64_t g_sdhci_base;
+        extern void bwfm_sdio_start(uint32_t, uint32_t);
+        if (!g_sdio_base && g_sdhci_base)
+            g_sdio_base = (uint32_t)g_sdhci_base;
+        if (g_sdio_base)
+            bwfm_sdio_start(g_sdio_base, g_sdio_irq);
+    }
 }
 
 void acpi_bringup(void)

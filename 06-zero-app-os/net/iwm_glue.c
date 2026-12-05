@@ -36,6 +36,7 @@ void wpa_pbkdf2_sha1(const uint8_t *, size_t, const uint8_t *, size_t,
 
 static struct iwm_softc iwm_sc;
 static int iwm_found;
+struct ieee80211com *g_wifi_ic;
 
 extern uint32_t pci_cfg_read(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t off);
 
@@ -68,6 +69,7 @@ void iwm_try_attach(void)
                 printf("[iwm] 8086:2526 at %u:%u.%u, attaching OpenBSD iwm(4)\n", bus, dev, fn);
                 iwm_attach(NULL, &iwm_sc.sc_dev, &pa);
                 wifi_netif_bind(&iwm_sc.sc_ic.ic_if);
+                g_wifi_ic = &iwm_sc.sc_ic;
                 iwm_found = 1;
                 break;
             }
@@ -90,23 +92,23 @@ static void wifi_status(void)
 {
     extern uint32_t g_sdio_base, g_sdio_irq;
     if (g_sdio_base)
-        printf("[wifi] sdio host mem %x irq %u. bwfm(4) is not linked\n", g_sdio_base, g_sdio_irq);
-    if (!iwm_found) {
-        printf("[wifi] iwm0 absent (want 8086:2526). firmware module iwm-9260-46\n");
+        printf("[wifi] sdio host mem %x irq %u (INT33BB)\n", g_sdio_base, g_sdio_irq);
+    if (!g_wifi_ic) {
+        printf("[wifi] no radio (want 8086:2526 or INT33BB)\n");
         return;
     }
-    struct ieee80211com *ic = &iwm_sc.sc_ic;
-    printf("[wifi] iwm0 state %u flags 0x%x ssid %.*s\n",
-           ic->ic_state, ic->ic_flags, ic->ic_des_esslen, ic->ic_des_essid);
+    struct ieee80211com *ic = g_wifi_ic;
+    printf("[wifi] %s state %u flags 0x%x ssid %.*s\n",
+           ic->ic_if.if_xname, ic->ic_state, ic->ic_flags, ic->ic_des_esslen, ic->ic_des_essid);
 }
 
 static void wifi_scan(void)
 {
-    if (!iwm_found) {
+    if (!g_wifi_ic) {
         wifi_status();
         return;
     }
-    struct ifnet *ifp = &iwm_sc.sc_ic.ic_if;
+    struct ifnet *ifp = &g_wifi_ic->ic_if;
     ifp->if_flags |= IFF_UP;
     if (ifp->if_ioctl)
         ifp->if_ioctl(ifp, SIOCSIFFLAGS, NULL);
@@ -126,11 +128,11 @@ static void wifi_connect(const char *args)
     while (*args == ' ')
         args++;
     int pl = tok(args, pass, sizeof pass);
-    if (!iwm_found || sl < 1 || pl < 8) {
-        printf("[wifi] connect <ssid> <pass> needs an attached 9260 and an 8..63 char passphrase\n");
+    if (!g_wifi_ic || sl < 1 || pl < 8) {
+        printf("[wifi] connect <ssid> <pass> needs a radio and an 8..63 char passphrase\n");
         return;
     }
-    struct ieee80211com *ic = &iwm_sc.sc_ic;
+    struct ieee80211com *ic = g_wifi_ic;
     wpa_pbkdf2_sha1((const uint8_t *)pass, (size_t)pl,
                     (const uint8_t *)ssid, (size_t)sl, 4096, ic->ic_psk, 32);
     ic->ic_des_esslen = (u_int)sl;

@@ -256,7 +256,7 @@ int main(int argc, char **argv)
     fadt.header.length = sizeof fadt;
     fadt.dsdt = (uint32_t)(uintptr_t)dsdt;
     /* BIOS NVS is not in the DSDT file. Seed the fields _CRS actually reads. */
-    put32(SI0A_OFF, 0xD0629000u);
+    put32(SI0A_OFF, 0x90905000u);
     put32(SI0A_OFF + 4, 0x1000u);
     put32(SI0A_OFF + 8, 0xD0000000u); /* SI1A, PUNIT window for PSAT */
     lai_set_acpi_revision(1);
@@ -275,7 +275,7 @@ int main(int argc, char **argv)
         return 1;
     if (call0("\\_SB.SDHB.BRCM._PS0") != 0 && call0("\\_SB_.SDHB.BRCM._PS0") != 0)
         return 1;
-    if (base != 0xD0629000u || len != 0x1000u || irq != 0x2E || brcm_irq != 0x49) {
+    if (base != 0x90905000u || len != 0x1000u || irq != 0x2E || brcm_irq != 0x49) {
         printf("FAIL crs base %08x len %u irq %u brcm %u\n", base, len, irq, brcm_irq);
         return 1;
     }
@@ -283,6 +283,6 @@ int main(int argc, char **argv)
         printf("FAIL _PS0 did not touch the GPIO opregion\n");
         return 1;
     }
-    printf("PASS t100tal SDHB mem D0629000 irq 46 BRCM oob irq 73 gpio writes %d\n", gpio_log_n);
+    printf("PASS t100tal SDHB mem 90905000 irq 46 BRCM oob irq 73 gpio writes %d\n", gpio_log_n);
     return 0;
 }

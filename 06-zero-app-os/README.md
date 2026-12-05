@@ -210,9 +210,9 @@ Console: `wifi scan`, `wifi connect <ssid> <pass>`, `wifi status`. The passphras
 
 `re(4)` attaches on `10ec:8168`, `10ec:8169`, or `10ec:8139` and uses a second lwIP netif. Wi-Fi becomes the default when its link comes up. The PHY path is a BMSR link poll inside `mii_tick`, not OpenBSD's full MII state machine. QEMU has no 8168, so this driver is compile-and-link only.
 
-`bwfm(4)` and `sdhc`/`sdmmc` are not linked. Those OpenBSD sources still need shims for `pool` and kernel threads, and the SCSI and FDT parts are not needed for SDIO WLAN. HID `80860F14` is what `lai` looks up; `_PS0` and `_PR0` run when that device is present. QEMU has no such device. `sdhci=0x<base>` is the override until a real DSDT supplies the `_CRS` memory range.
+`bwfm(4)` SDIO, `sdhc`, and the `sdmmc` core are linked in the `NET=1` kernel. SCSI and FDT are not. The task thread and `kthread` calls are cooperative: discovery runs inline, and the APIC poll drives `sdhc_intr`. When `lai` finds `\_SB.SDHB` (`INT33BB`), the kernel runs `GPO2._REG`, `SDHB._PS0`, and `BRCM._PS0`, then `sdhc_host_found` on the `_CRS` window. On the T100TAL that window is `0x90905000` length `0x1000`, IRQ 46 (Linux `mmc0`, Broadcom functions `mmc0:0001:1` and `:2`). The OOB IRQ 73 is optional; command completion is polled. `sdhci=0x90905000` is the override when `_CRS` returns a zero base. QEMU's DSDT has no `INT33BB`, so this path does not run there. Firmware `brcmfmac43340-sdio.bin` and an NVRAM text whose module name contains `43340` and `.txt` are read from Multiboot modules. `wifi scan`, `wifi connect`, and `wifi status` use that interface once it attaches, through the same lwIP netif as iwm.
 
-GRUB uses Multiboot2 so the kernel receives the ACPI RSDP (tags 14 and 15) and the EFI system table. `qemu -kernel` still uses the Multiboot1 header. managarm `lai` (MIT) builds the namespace from that RSDP. On QEMU it prints `_HID` values such as `PNP0A03` and a `_CRS` I/O range; HID `80860F14` is absent from QEMU's DSDT. `sdhci=0x<base>` remains the MMIO override. `bwfm(4)` is not linked yet.
+GRUB uses Multiboot2 so the kernel receives the ACPI RSDP (tags 14 and 15) and the EFI system table. `qemu -kernel` still uses the Multiboot1 header. managarm `lai` (MIT) builds the namespace from that RSDP. On QEMU it prints `_HID` values such as `PNP0A03` and a `_CRS` I/O range.
 
 Ready-to-flash images (firmware paths are environment variables, never committed):
 
@@ -237,13 +237,13 @@ X395:
 
 T100TAL:
 
-1. The log names SDIO `02d0:a94d` and the EFI NVRAM GUID. The radio driver is not in this image, so `wifi connect` cannot associate.
+1. The log names `INT33BB`, `[bwfm] INT33BB SDIO MMIO 90905000`, and then the card. `wifi connect` is wired to that interface. Association on the air is still untested.
 2. The internal keyboard is USB HID. PS/2 is skipped when port `0x64` reads `0xFF`.
-3. Extract NVRAM with the `dd` command above and pass it as `NVRAM=` the next time the SDIO driver is linked.
+3. Extract NVRAM with the `dd` command above and pass it as `NVRAM=` so the module name contains `43340` and `.txt`.
 
 ### Limits (tested vs not)
 
-Tested in QEMU without KVM: pure `make` boots and prints the `[hw]` lines (this machine has neither the 9260, the RTL8168, nor the SDIO function); `remote_only` skips the local model; virtio-net DHCP `10.0.2.15`. HTTPS `POST /v1/chat/completions` against the TLS 1.2 mock (`https://10.0.2.2:8443/v1`, test CA) reports `[STAGE3_GEN] PASS` and, after a Ring-0 `#PF`, `[STAGE3_REPAIR] PASS`. BearSSL is built with `-DBR_AES_X86NI=0 -DBR_SSE2=0` because the AES-NI/SSE2 code takes `#GP` on this kernel. lwIP DNS uses the QEMU resolver `10.0.2.3`. No public root is bundled. Host checks: PBKDF2 RFC 6070 and the IEEE passphrase `password`/`IEEE`, AES-CMAC RFC 4493, a 64-byte Ethernet mbuf loopback, and the T100TAL NVRAM text (`manfid=0x2d0`, `boardtype=0x0653`, AP6234) when that file is passed to `build/nvram_check`. Not run on the X395 or the T100TAL: iwm firmware load, scan, the 4-way handshake on the air, DHCP or HTTPS over the radio, RTL8168 packets, and anything on the BCM43340. `bwfm(4)` is not in the binary. The COM2 bridge remains the pure-NASM path (`host/zero_remote/bridge.py`).
+Tested in QEMU without KVM: pure `make` boots and prints the `[hw]` lines (this machine has neither the 9260, the RTL8168, nor the SDIO function); `remote_only` skips the local model; virtio-net DHCP `10.0.2.15`. HTTPS `POST /v1/chat/completions` against the TLS 1.2 mock (`https://10.0.2.2:8443/v1`, test CA) reports `[STAGE3_GEN] PASS` and, after a Ring-0 `#PF`, `[STAGE3_REPAIR] PASS`. BearSSL is built with `-DBR_AES_X86NI=0 -DBR_SSE2=0` because the AES-NI/SSE2 code takes `#GP` on this kernel. lwIP DNS uses the QEMU resolver `10.0.2.3`. No public root is bundled. Host checks: PBKDF2 RFC 6070 and the IEEE passphrase `password`/`IEEE`, AES-CMAC RFC 4493, a 64-byte Ethernet mbuf loopback, SDIO CMD52/CMD53 argument bits against the SD spec, the NVRAM newline conversion, and the T100TAL NVRAM text (`manfid=0x2d0`, `boardtype=0x0653`, AP6234) when that file is passed to `build/nvram_check`. The host DSDT test seeds GNVS `SI0A` with `0x90905000` and expects SDHB memory `0x90905000`, length `0x1000`, IRQ 46, and BRCM OOB IRQ 73. Not run on the X395 or the T100TAL: iwm firmware load, scan, the 4-way handshake on the air, DHCP or HTTPS over the radio, RTL8168 packets, and BCM43340 SDIO command completion. `bwfm(4)` is in the `NET=1` binary and is called only when `INT33BB` is in the namespace. The COM2 bridge remains the pure-NASM path (`host/zero_remote/bridge.py`).
 
 ---
 
@@ -278,7 +278,7 @@ TARGET=x395 FW_9260=/path/iwlwifi-9260-th-b0-jf-b0-46.ucode bash scripts/mkimage
 TARGET=t100tal FW_BCM=/path/brcmfmac43340-sdio.bin NVRAM=/path/nvram.txt bash scripts/mkimage.sh
 ```
 
-GRUB は Multiboot2 です。`qemu -kernel` は Multiboot1 のままです。`lai`（MIT）が RSDP から名前空間を作り、QEMU では `_HID`（例 `PNP0A03`）と `_CRS` を出します。QEMU の DSDT に `80860F14` はありません。`_PS0` と `_PR0` はそのデバイスがあるときだけ実行します。`bwfm(4)` は未リンクで、残りは `pool` とスレッドのシムです。iwx も未リンク。RTL8168 の PHY は BMSR のリンクビットを見るだけで、QEMU に 8168 は無いのでパケットは未試験。
+GRUB は Multiboot2 です。`qemu -kernel` は Multiboot1 のままです。`lai`（MIT）が RSDP から名前空間を作り、QEMU では `_HID`（例 `PNP0A03`）と `_CRS` を出します。T100TAL の WLAN SDIO ホストは `\_SB.SDHB`（`INT33BB`）で、実機の MMIO は `0x90905000` 長さ `0x1000`、IRQ 46 です。`NET=1` は `bwfm(4)` と `sdhc`/`sdmmc` をリンクし、`INT33BB` が見つかったときだけ接続します。`sdhci=0x90905000` は `_CRS` のベースが 0 のときの上書きです。OOB IRQ 73 は使わず、SDHCI の完了はポーリングです。ファームウェア `brcmfmac43340-sdio.bin` と `43340` を含む NVRAM テキストは Multiboot モジュールから読みます。QEMU の DSDT に `INT33BB` は無いので、この経路はそこでは動きません。電波上の接続は未試験です。iwx も未リンク。RTL8168 の PHY は BMSR のリンクビットを見るだけで、QEMU に 8168 は無いのでパケットは未試験。
 
 実機（X395）: USB の ISO を COM1 115200 で見る。`8086:2526` と `[iwm] ... attaching`、`wifi status`、`wifi scan`、`wifi connect SSID パス`（空白なし）。`[net] iwm0 link up, dhcp` のあとリモートプロンプト。公開 HTTPS はテスト CA しか入っていないので、そのサーバのルートを追加するまで失敗する。有線は `[re] ... attaching` と `[net] re0 link up, dhcp`。Wi-Fi がリンクすると既定経路になる。
 

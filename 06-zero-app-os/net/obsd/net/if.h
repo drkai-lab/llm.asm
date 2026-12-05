@@ -37,6 +37,7 @@ struct ifqueue {
 #define ifq_set_oactive(q) do { (q)->ifq_oactive = 1; } while (0)
 #define ifq_clr_oactive(q) do { (q)->ifq_oactive = 0; } while (0)
 struct mbuf *ifq_dequeue(struct ifqueue *);
+#define ifq_empty(q) ((q)->ifq_len == 0)
 struct ifnet;
 struct ifiqueue {
     struct ifnet *ifiq_if;

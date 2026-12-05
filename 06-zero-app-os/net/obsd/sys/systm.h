@@ -25,6 +25,14 @@ int suser(void *);
 extern void *curproc;
 void splassert(int);
 int splnet(void);
+#define splhigh() splnet()
+#define splbio() splnet()
+#define SET(t, f) ((t) |= (f))
+#define CLR(t, f) ((t) &= ~(f))
+struct device;
+extern struct device *rootdv;
+extern int tick;
+extern int nowake;
 void splx(int);
 #define KASSERT(e) do { if (!(e)) panic("assert"); } while (0)
 extern const char *hw_vendor;

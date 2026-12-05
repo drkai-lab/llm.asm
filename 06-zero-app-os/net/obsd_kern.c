@@ -26,6 +26,8 @@ extern uint32_t g_mb_info;
 static char *fw_strstr(const char *h, const char *n);
 
 int cold = 0;
+int tick = 10000;
+int nowake;
 const char *hw_vendor;
 const char *hw_prod;
 void *curproc = 0;
@@ -629,6 +631,8 @@ struct taskq *taskq_create(const char *n, unsigned a, int b, unsigned c)
     static struct taskq dummy;
     return &dummy;
 }
+void taskq_barrier(struct taskq *q) { (void)q; }
+void taskq_destroy(struct taskq *q) { (void)q; }
 
 static void run_timeouts(void)
 {
@@ -659,7 +663,7 @@ static void run_tasks(void)
 }
 
 /* ---- interrupt poll / sleep ---- */
-#define NIRQ 4
+#define NIRQ 8
 static struct {
     int (*fn)(void *);
     void *arg;
@@ -972,6 +976,10 @@ int loadfirmware(const char *name, uint8_t **data, size_t *len)
         if (cmd && name && fw_strstr(cmd, name))
             match = 1;
         if (!match && name && fw_strstr(name, "9260") && cmd && fw_strstr(cmd, "9260"))
+            match = 1;
+        if (!match && name && cmd && fw_strstr(name, "43340") && fw_strstr(cmd, "43340") &&
+            ((fw_strstr(name, ".txt") && fw_strstr(cmd, ".txt")) ||
+             (fw_strstr(name, ".bin") && fw_strstr(cmd, ".bin"))))
             match = 1;
         if (!match)
             continue;

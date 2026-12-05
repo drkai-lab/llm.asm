@@ -12,6 +12,11 @@ struct cfdriver {
     const char *cd_name;
     int cd_class;
 };
+struct cfattach;
+struct cfdata {
+    struct cfdriver *cf_driver;
+    struct cfattach *cf_attach;
+};
 struct cfattach {
     size_t ca_devsize;
     int (*ca_match)(struct device *, void *, void *);
@@ -20,7 +25,10 @@ struct cfattach {
     int (*ca_activate)(struct device *, int);
 };
 #define DV_IFNET 1
+#define DV_DULL 0
 #define DVACT_QUIESCE 1
+#define DVACT_POWERDOWN 5
+#define DETACH_FORCE 1
 #define DVACT_SUSPEND 2
 #define DVACT_RESUME 3
 #define DVACT_WAKEUP 4
