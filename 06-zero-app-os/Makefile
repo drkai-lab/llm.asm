@@ -66,7 +66,13 @@ LWIP_SRC := \
 	third_party/lwip/src/core/ipv4/dhcp.c \
 	third_party/lwip/src/netif/ethernet.c
 BEAR_SRC := $(shell find third_party/bearssl/src -name '*.c')
-NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c $(LWIP_SRC) $(BEAR_SRC)
+OBSD_SRC := $(wildcard third_party/openbsd/net80211/*.c) \
+	$(wildcard third_party/openbsd/crypto/*.c) \
+	third_party/openbsd/dev/pci/if_iwm.c \
+	third_party/openbsd/kern/subr_tree.c
+NET_SRC := net/glue.c net/virtio_net.c net/https_chat.c net/test_ca_ta.c \
+	net/obsd_kern.c net/wpa_kdf.c net/iwm_glue.c \
+	$(OBSD_SRC) $(LWIP_SRC) $(BEAR_SRC)
 NET_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(NET_SRC))
 OBJS += $(NET_OBJ)
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)
@@ -79,7 +85,16 @@ RAM     ?= 256M
 VNC     ?= :1
 CMDLINE ?=
 
-.PHONY: all iso iso-full check run vnc test net clean
+.PHONY: all iso iso-full check run vnc test net clean wpa-test
+
+wpa-test: $(BUILD)/net/wpa_kdf.o
+	gcc -std=gnu11 -no-pie -Ithird_party/openbsd net/wpa_vec_test.c $(BUILD)/net/wpa_kdf.o \
+		$(BUILD)/third_party/openbsd/crypto/hmac.o $(BUILD)/third_party/openbsd/crypto/sha1.o \
+		$(BUILD)/third_party/openbsd/crypto/md5.o $(BUILD)/third_party/openbsd/crypto/sha2.o \
+		$(BUILD)/third_party/openbsd/crypto/aes.o $(BUILD)/third_party/openbsd/crypto/cmac.o \
+		-o $(BUILD)/wpa_vec_test
+	$(BUILD)/wpa_vec_test
+	gcc -std=gnu11 net/fw_parse_test.c -o $(BUILD)/fw_parse_test
 
 all: $(ELF)
 
@@ -88,6 +103,20 @@ $(BUILD):
 
 $(BUILD)/%.o: $(SRC_DIR)/%.asm $(SRC_DIR)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+OBSD_CFLAGS := $(CFLAGS) -D_KERNEL -include sys/cdefs.h \
+	-Inet/obsd -Ithird_party/openbsd -Ithird_party/openbsd/dev/pci
+
+$(BUILD)/third_party/openbsd/%.o: third_party/openbsd/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+
+$(BUILD)/net/obsd_kern.o: net/obsd_kern.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/wpa_kdf.o: net/wpa_kdf.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
+$(BUILD)/net/iwm_glue.o: net/iwm_glue.c | $(BUILD)
+	$(CC) $(OBSD_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c | $(BUILD)
 	@mkdir -p $(dir $@)

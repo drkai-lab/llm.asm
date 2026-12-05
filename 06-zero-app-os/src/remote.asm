@@ -48,6 +48,8 @@ extern pci_scan_report
 extern net_chat_complete
 extern net_ops_init
 extern net_ops_status
+extern wifi_command
+extern iwm_try_attach
 
 ; int cpu_has_llm_isa(void) -> eax = 1 if AVX2+FMA+F16C and OSXSAVE
 cpu_has_llm_isa:
@@ -1028,12 +1030,15 @@ remote_handle_line:
 .h10:
     mov     rdi, rbx
     lea     rsi, [rel c_wifi]
-    call    cstr_eq
+    mov     edx, 4
+    call    cstr_prefix
     test    eax, eax
     jz      .h11
-    call    pci_scan_report
-    lea     rdi, [rel msg_wifi_cmd]
-    call    console_write_cstr
+    mov     rdi, rbx
+    mov     rax, rsp
+    and     rsp, -16
+    call    wifi_command
+    mov     rsp, rax
     jmp     .yes
 .h11:
     mov     rdi, rbx

@@ -38,6 +38,18 @@ if [[ -n "$MODEL" && -f "$MODEL" ]]; then
     fi
 fi
 
+# Optional firmware and NVRAM. Not stored in git. Example:
+#   FW_MODULES="iwlwifi-9260-th-b0-jf-b0-46.ucode" bash scripts/mkiso.sh ...
+# The module command string is the file name; iwm loadfirmware matches "9260" or "iwm-9260-46".
+if [[ -n "${FW_MODULES:-}" ]]; then
+    for f in $FW_MODULES; do
+        bn=$(basename "$f")
+        echo "[mkiso] bundling module $bn"
+        cp "$f" "$ISO_ROOT/boot/$bn"
+        MOD_LINE+=$'\n'"    module /boot/$bn $bn"
+    done
+fi
+
 cat > "$ISO_ROOT/boot/grub/grub.cfg" << GRUBEOF
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial

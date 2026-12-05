@@ -200,13 +200,30 @@ grep -E '^(manfid|prodid|vendid|devid|boardtype|boardrev)=' brcmfmac43340-sdio.A
 
 The extracted text starts with `manfid=0x2d0`, `prodid=0x0653`, `vendid=0x14e4`, `devid=0x4386`, `boardtype=0x0653`, `boardrev=0x1203`, and the header names AP6234. Pass that file and `brcmfmac43340-sdio.bin` as Multiboot modules when the bwfm port loads firmware. The NVRAM is board calibration, not an API key. It is not committed here.
 
-Linux `iwlwifi` was rejected as the port base: it is GPL and it is a client of `mac80211`/`cfg80211`. The ISC bases are OpenBSD `iwm(4)` plus `net80211` for the 9260 (this is the X395 port), `iwx(4)` only if a later machine is AX200/AX210, and `bwfm(4)` plus `sdhc(4)` for the BCM43340. None of those trees are linked. `wifi` does not associate. `CSR_HW_REV` is read when an Intel WLAN BAR is mapped; that read has not run on the X395. re(4) for the RTL8168 is not linked either.
+`make NET=1` links OpenBSD `iwm(4)` (`third_party/openbsd/dev/pci/if_iwm.c`) and the OpenBSD `net80211` sources that implement scan, association, the WPA2 4-way handshake (`ieee80211_pae_input.c`, PBKDF2 in `net/wpa_kdf.c`, CCMP in `ieee80211_crypto_ccmp.c`). The iwm headers are dual BSD/GPLv2; this tree uses the BSD grant. `net/obsd` is the shim (mbuf, bus_dma with identity-mapped physical addresses, PCI config, polled IRQ, one sleeper). When the PCI scan sees `8086:2526`, it calls `iwm_attach`. Console: `wifi scan`, `wifi connect <ssid> <pass>`, `wifi status`. The passphrase is turned into a PSK with PBKDF2-HMAC-SHA1 (4096 rounds) and stored in `ic_psk`. Firmware is loaded by the driver's `loadfirmware("iwm-9260-46")` from a Multiboot module whose command string contains `9260` or `iwm-9260-46`. Pass the linux-firmware file `iwlwifi-9260-th-b0-jf-b0-46.ucode` (do not commit it):
+
+```bash
+FW_MODULES=/path/iwlwifi-9260-th-b0-jf-b0-46.ucode bash scripts/mkiso.sh build/zero-app-os.elf build/x395.iso
+```
+
+`iwx(4)`, `re(4)` for the RTL8168, and `bwfm(4)`/`sdhc` for the BCM43340 are not linked. The RTL8168 and the SDIO chip are named in the boot log only.
+
+### Real-hardware checklist
+
+On the X395, write the ISO to a USB stick and boot the `NET=1` image with the 9260 firmware module. The serial console is COM1.
+
+1. Confirm the scan line `8086:2526` and `[iwm] 8086:2526 ... attaching OpenBSD iwm(4)`.
+2. `wifi status` should name `iwm0`. If firmware is missing it says it could not read `iwm-9260-46`.
+3. `wifi scan`, then `wifi connect <ssid> <pass>` (no spaces in the SSID or passphrase).
+4. This build does not yet hand decrypted Wi-Fi frames to lwIP DHCP. Association, if it happens, is visible only in the iwm log.
+
+On the T100TAL the BCM43340 path is not linked. Boot still prints the SDIO IDs. Extract NVRAM with the `dd` command above before a later bwfm port.
 
 Until a driver lands, the tested way to reach an OpenAI-compatible endpoint is virtio-net (QEMU) or the COM2 bridge. The X395 and the T100TAL have neither unless you add a serial port.
 
 ### Limits (tested vs not)
 
-Tested in QEMU without KVM: pure `make` selftest 6/6; PCI ID dump and the `[hw]` lines (the QEMU machine has neither the 9260 nor the RTL8168 nor the SDIO function, so those lines say `not in this PCI scan`); `remote_only` skips the local model; virtio-net DHCP `10.0.2.15`. HTTP and HTTPS `POST /v1/chat/completions` both assemble and run. HTTPS against the TLS 1.2 mock (`https://10.0.2.2:8443/v1`, test CA) reports `[STAGE3_GEN] PASS` and, after a Ring-0 `#PF`, `[STAGE3_REPAIR] PASS`. BearSSL is built with `-DBR_AES_X86NI=0 -DBR_SSE2=0`: the AES-NI/SSE2 implementations execute aligned XMM stores and take `#GP` (vector 13) on this kernel. The integer AES/GHASH path completes the handshake. lwIP DNS resolves hostnames (QEMU resolver `10.0.2.3`). No public root is bundled, so a public HTTPS host still fails certificate checks until its root is added. The COM2 bridge is the pure-NASM path (`host/zero_remote/bridge.py`, OpenAI Python client). Not run on the X395 or the T100TAL: iwm firmware load, scan, WPA, association, SDIO enumeration, RTL8168 packets, `CSR_HW_REV`.
+Tested in QEMU without KVM: pure `make` selftest 6/6; PCI ID dump and the `[hw]` lines (the QEMU machine has neither the 9260 nor the RTL8168 nor the SDIO function, so those lines say `not in this PCI scan`); `remote_only` skips the local model; virtio-net DHCP `10.0.2.15`. HTTP and HTTPS `POST /v1/chat/completions` both assemble and run. HTTPS against the TLS 1.2 mock (`https://10.0.2.2:8443/v1`, test CA) reports `[STAGE3_GEN] PASS` and, after a Ring-0 `#PF`, `[STAGE3_REPAIR] PASS`. BearSSL is built with `-DBR_AES_X86NI=0 -DBR_SSE2=0`: the AES-NI/SSE2 implementations execute aligned XMM stores and take `#GP` (vector 13) on this kernel. The integer AES/GHASH path completes the handshake. lwIP DNS resolves hostnames (QEMU resolver `10.0.2.3`). No public root is bundled, so a public HTTPS host still fails certificate checks until its root is added. The COM2 bridge is the pure-NASM path (`host/zero_remote/bridge.py`, OpenAI Python client). Not run on the X395 or the T100TAL: iwm firmware load into the NIC, scan, the 4-way handshake on the air, association, SDIO, RTL8168 packets, `CSR_HW_REV`. `re(4)` and `bwfm(4)` are not in the binary. Host checks that did run: PBKDF2 RFC 6070 and the IEEE passphrase `password`/`IEEE`, AES-CMAC RFC 4493, and a TLV walk of `iwlwifi-9260-th-b0-jf-b0-46.ucode` (magic `0x0a4c5749`, 59 TLVs, version word `0x2e`). QEMU has no 9260, so `iwm_attach` is not entered there.
 
 ---
 
@@ -234,7 +251,11 @@ EFI=/sys/firmware/efi/efivars/nvram-74b00bd9-805a-4d61-b51f-43268123d113
 dd if="$EFI" bs=1 skip=4 of=brcmfmac43340-sdio.ASUSTeK-T100TAL.txt
 ```
 
-`iwlwifi` は GPL かつ `mac80211` 依存のため見送り。9260 は OpenBSD `iwm(4)` + `net80211`、AX200/AX210 だけが `iwx(4)`、T100TAL は `bwfm(4)` + `sdhc(4)`。いずれも未リンク。`wifi` は関連しない。
+`make NET=1` は OpenBSD の `iwm(4)` と `net80211`（スキャン、アソシエーション、WPA2 4-way、CCMP）をリンクする。`8086:2526` を見ると `iwm_attach` を呼ぶ。コンソールは `wifi scan`、`wifi connect <ssid> <pass>`、`wifi status`。パスフレーズは PBKDF2-HMAC-SHA1（4096 回）で PSK にする。ファームウェアは Multiboot モジュールで、コマンド文字列に `9260` か `iwm-9260-46` を含める（`iwlwifi-9260-th-b0-jf-b0-46.ucode`。git には入れない）。`FW_MODULES=... bash scripts/mkiso.sh` で ISO に同梱できる。
 
-QEMU で確認済み: 純粋 `make` の selftest、PCI と `[hw]` 行、`remote_only`、virtio-net の DHCP、HTTP と HTTPS の chat completion からの uasm 実行（`[STAGE3_GEN] PASS` と `#PF` 後の `[STAGE3_REPAIR] PASS`）。BearSSL は AES-NI/SSE2 を切って整数実装だけを使う（有効だと `#GP`）。公開 CA は同梱していない。実機の iwm ロード、スキャン、WPA、SDIO、RTL8168 の送受信は未試験です。
+`re(4)`（RTL8168）と `bwfm(4)`/`sdhc`（BCM43340）はまだリンクしていない。iwx も未リンク。
+
+実機の手順（X395）: `NET=1` の ISO を USB から起動し、COM1 を見る。`8086:2526` と `[iwm] ... attaching` を確認し、`wifi status`、`wifi scan`、`wifi connect SSID パス`（空白なし）。復号したフレームを lwIP の DHCP に渡す処理はまだない。T100TAL は起動ログに SDIO ID が出るだけで、無線ドライバは動かない。
+
+QEMU では 9260 が無いので `iwm_attach` は呼ばれない。ホストで確認したのは PBKDF2（RFC 6070 と IEEE の password/IEEE）、AES-CMAC（RFC 4493）、実ファイル `iwlwifi-9260-th-b0-jf-b0-46.ucode` の TLV 59 個。電波での関連・WPA・SDIO・RTL8168 は未試験。
 

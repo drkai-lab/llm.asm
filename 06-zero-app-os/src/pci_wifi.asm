@@ -12,6 +12,7 @@ global pci_scan_report
 
 extern console_write_cstr
 extern console_putc
+extern iwm_try_attach
 
 ; edi=bus esi=dev edx=fn ecx=off -> eax. Clobbers rdi,rsi,rdx,rcx,rax.
 pci_cfg_read:
@@ -466,6 +467,10 @@ pci_scan_report:
     call    console_write_cstr
     lea     rdi, [rel msg_t100b]
     call    console_write_cstr
+    mov     rax, rsp
+    and     rsp, -16
+    call    iwm_try_attach
+    mov     rsp, rax
 .ret:
     pop     r13
     pop     r12

@@ -18,6 +18,7 @@ extern g_boot_tsc
 extern g_mb_magic
 extern g_mb_info
 extern g_abi_page
+extern obsd_poll
 
 section .text
 
@@ -1103,6 +1104,7 @@ console_readline:
     xor     ebx, ebx
 
 .poll:
+    call    obsd_poll
     call    serial_try_getc
     cmp     eax, -1
     jne     .got_char
