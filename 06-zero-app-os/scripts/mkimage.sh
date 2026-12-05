@@ -17,6 +17,8 @@ mods=()
 case "$TARGET" in
 x395)
     out="${OUT:-build/x395.iso}"
+    export GRUB_DEFAULT="${GRUB_DEFAULT:-1}"
+    export GRUB_TIMEOUT="${GRUB_TIMEOUT:-15}"
     if [[ -n "${FW_9260:-}" ]]; then
         mods+=("$FW_9260")
     else
@@ -25,6 +27,8 @@ x395)
     ;;
 t100tal)
     out="${OUT:-build/t100tal.iso}"
+    export GRUB_DEFAULT="${GRUB_DEFAULT:-3}"
+    export GRUB_TIMEOUT="${GRUB_TIMEOUT:-15}"
     if [[ -n "${FW_BCM:-}" ]]; then
         mods+=("$FW_BCM")
     else

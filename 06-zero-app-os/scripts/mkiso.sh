@@ -54,8 +54,8 @@ cat > "$ISO_ROOT/boot/grub/grub.cfg" << GRUBEOF
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial
 terminal_output console serial
-set timeout=1
-set default=0
+set timeout=${GRUB_TIMEOUT:-10}
+set default=${GRUB_DEFAULT:-0}
 
 # Graphics for the kernel: on UEFI the GOP framebuffer (the Bochs VGA card does not exist
 # on real hardware); on BIOS GRUB sets the VBE mode the Multiboot header asks for.
@@ -67,14 +67,26 @@ fi
 set gfxmode=1366x768x32,1024x768x32,auto
 set gfxpayload=keep
 
-menuentry "Zero-App Ephemeral OS" {
-    multiboot /boot/zero-app-os.elf
+menuentry "builtin (on-device model)" {
+    multiboot /boot/zero-app-os.elf backend=builtin
 ${MOD_LINE}
     boot
 }
 
-menuentry "Zero-App OS remote-only (no on-device model)" {
-    multiboot /boot/zero-app-os.elf remote_only=1 backend=remote transport=net
+menuentry "remote via Wi-Fi" {
+    multiboot /boot/zero-app-os.elf backend=remote transport=wifi prefer=wifi
+${MOD_LINE}
+    boot
+}
+
+menuentry "remote via wired" {
+    multiboot /boot/zero-app-os.elf backend=remote transport=net prefer=wired
+${MOD_LINE}
+    boot
+}
+
+menuentry "remote_only (no on-device model)" {
+    multiboot /boot/zero-app-os.elf remote_only=1 backend=remote transport=wifi prefer=wifi
 ${MOD_LINE}
     boot
 }

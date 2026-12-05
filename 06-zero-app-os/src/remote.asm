@@ -17,6 +17,11 @@ g_backend:      db 0
 g_transport:    db 0
 g_remote_only:  db 0
 g_uart_ok:      db 0
+; 0 = Wi-Fi wins the default route when it links. 1 = wired (re) wins.
+global g_prefer_if
+g_prefer_if:    db 0
+global g_sdhci_base
+g_sdhci_base:   dq 0
 
 section .bss
 alignb 8
@@ -40,6 +45,7 @@ extern zapp_llm_generate_raw
 extern g_ai_ready
 extern g_patch_mode
 extern console_write_cstr
+extern serial_write_hex64
 extern console_putc
 extern timer_ns
 extern g_mb_magic
@@ -747,8 +753,35 @@ remote_parse_cmdline:
     lea     rsi, [rel k_tr_wifi]
     call    cstr_prefix_tok
     test    eax, eax
-    jz      .c6
+    jz      .c5b
     mov     byte [rel g_transport], 1
+    jmp     .skip
+.c5b:
+    mov     rdi, r12
+    lea     rsi, [rel k_prefer_wired]
+    call    cstr_prefix_tok
+    test    eax, eax
+    jz      .c5c
+    mov     byte [rel g_prefer_if], 1
+    jmp     .skip
+.c5c:
+    mov     rdi, r12
+    lea     rsi, [rel k_prefer_wifi]
+    call    cstr_prefix_tok
+    test    eax, eax
+    jz      .c5d
+    mov     byte [rel g_prefer_if], 0
+    jmp     .skip
+.c5d:
+    mov     rdi, r12
+    lea     rsi, [rel k_sdhci]
+    mov     edx, 6
+    call    cstr_prefix
+    test    eax, eax
+    jz      .c6
+    lea     rsi, [r12 + 6]
+    call    parse_hex64
+    mov     [rel g_sdhci_base], rax
     jmp     .skip
 .c6:
     mov     rdi, r12
@@ -814,6 +847,46 @@ remote_parse_cmdline:
 .done:
     pop     r12
     pop     rbx
+    ret
+
+; rsi -> hex (optional 0x). Returns rax.
+parse_hex64:
+    xor     rax, rax
+    cmp     byte [rsi], '0'
+    jne     .dig
+    cmp     byte [rsi + 1], 'x'
+    je      .px
+    cmp     byte [rsi + 1], 'X'
+    jne     .dig
+.px:
+    add     rsi, 2
+.dig:
+    movzx   ecx, byte [rsi]
+    cmp     cl, '0'
+    jb      .done
+    cmp     cl, '9'
+    jbe     .dec
+    cmp     cl, 'a'
+    jb      .up
+    cmp     cl, 'f'
+    ja      .done
+    sub     cl, 'a' - 10
+    jmp     .acc
+.up:
+    cmp     cl, 'A'
+    jb      .done
+    cmp     cl, 'F'
+    ja      .done
+    sub     cl, 'A' - 10
+    jmp     .acc
+.dec:
+    sub     cl, '0'
+.acc:
+    shl     rax, 4
+    or      rax, rcx
+    inc     rsi
+    jmp     .dig
+.done:
     ret
 
 ; copy until space or NUL
@@ -894,6 +967,20 @@ remote_boot_init:
     call    console_write_cstr
 .pci:
     call    pci_scan_report
+    cmp     byte [rel g_prefer_if], 0
+    je      .sdhci
+    lea     rdi, [rel msg_prefer_wired]
+    call    console_write_cstr
+.sdhci:
+    cmp     qword [rel g_sdhci_base], 0
+    je      .after_sdhci
+    lea     rdi, [rel msg_sdhci]
+    call    console_write_cstr
+    mov     rdi, [rel g_sdhci_base]
+    call    serial_write_hex64
+    mov     edi, 10
+    call    console_putc
+.after_sdhci:
     cmp     byte [rel g_transport], 1
     jne     .out
     call    net_ops_init
@@ -1109,6 +1196,9 @@ k_remote_only:     db "remote_only=1", 0
 k_tr_bridge:       db "transport=bridge", 0
 k_tr_net:          db "transport=net", 0
 k_tr_wifi:         db "transport=wifi", 0
+k_prefer_wired:    db "prefer=wired", 0
+k_prefer_wifi:     db "prefer=wifi", 0
+k_sdhci:           db "sdhci=", 0
 k_endpoint:        db "endpoint=", 0
 k_model:           db "model=", 0
 k_apikey:          db "apikey=", 0
@@ -1143,7 +1233,9 @@ msg_set_b:       db "[remote] backend=builtin", 10, 0
 msg_set_r:       db "[remote] backend=remote", 10, 0
 msg_set_bridge:  db "[remote] transport=bridge (COM2 host helper)", 10, 0
 msg_set_net:     db "[remote] transport=net (lwIP/TLS, make NET=1)", 10, 0
-msg_set_wifi:    db "[remote] transport=net. Wi-Fi association is not implemented; a virtio/e1000 NIC is used when present.", 10, 0
+msg_set_wifi:    db "[remote] transport=wifi (iwm netif when associated, else virtio)", 10, 0
+msg_prefer_wired: db "[net] prefer=wired (re0 keeps the default route)", 10, 0
+msg_sdhci:   db "[sdhci] MMIO override ", 0
 msg_set_ep:      db "[remote] endpoint=", 0
 msg_set_model:   db "[remote] model set", 10, 0
 msg_set_key:     db "[remote] apikey stored in RAM (not logged)", 10, 0

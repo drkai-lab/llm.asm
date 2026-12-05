@@ -116,7 +116,7 @@ static err_t wifi_if_init(struct netif *n)
     n->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
     n->output = etharp_output;
     n->linkoutput = wifi_linkoutput;
-    n->name[0] = (s == &slots[0]) ? 'w' : 'r';
+    n->name[0] = (s->ifp->if_xname[0] == 'r') ? 'r' : 'w';
     n->name[1] = 'l';
     return ERR_OK;
 }
@@ -146,10 +146,12 @@ void wifi_netif_link(struct ifnet *ifp, int up)
         return;
     if (up) {
         struct arpcom *ac = (struct arpcom *)ifp;
-        int prefer = s->nif.name[0] == 'w';
+        extern uint8_t g_prefer_if;
+        int wifi = s->nif.name[0] == 'w';
+        int want = (g_prefer_if == 0) ? wifi : !wifi;
         memcpy(s->nif.hwaddr, ac->ac_enaddr, 6);
         netif_set_link_up(&s->nif);
-        if (prefer || !netif_default || !netif_is_link_up(netif_default))
+        if (want || !netif_default || !netif_is_link_up(netif_default))
             netif_set_default(&s->nif);
         dhcp_start(&s->nif);
         printf("[net] %s link up, dhcp\n", ifp->if_xname);

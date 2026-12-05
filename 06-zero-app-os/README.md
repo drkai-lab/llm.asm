@@ -212,6 +212,8 @@ Console: `wifi scan`, `wifi connect <ssid> <pass>`, `wifi status`. The passphras
 
 `bwfm(4)` and `sdhc`/`sdmmc` are not linked. The OpenBSD SDIO driver (`if_bwfm_sdio.c`, `bwfm.c`, `sdhc.c`, `sdmmc.c`, about 7400 lines) also needs the SCSI layer, `pool`, kernel threads, FDT, and the ACPI AML interpreter. `sdhc_acpi.c` matches HID `80860F14`, which is the Bay Trail SD host, but this kernel has no AML parser. The boot log still prints the BCM43340 IDs. A later port would take the SDHCI MMIO base from Linux (`/proc/iomem` or the ACPI device resources) rather than a PCI BAR.
 
+GRUB lists four entries: builtin, remote via Wi-Fi (`transport=wifi prefer=wifi`), remote via wired (`transport=net prefer=wired`), and remote_only. `sdhci=0x<base>` records an SDHCI MMIO override (printed at boot; the Broadcom driver is not linked yet).
+
 Ready-to-flash images (firmware paths are environment variables, never committed):
 
 ```bash
